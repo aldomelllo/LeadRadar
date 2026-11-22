@@ -1,0 +1,6 @@
+{
+  "name": "LeadRadar GMN",
+  "description": "Plataforma de prospecção no Google Meu Negócio com auditoria de site, redes sociais e atualização da ficha GMN, funil CRM anti-duplicidade, WhatsApp Web, follow-ups e Google Meet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
