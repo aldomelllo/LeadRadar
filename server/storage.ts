@@ -5,6 +5,7 @@ import type { UserPermissions } from '../src/types/lead.js';
 import { INITIAL_LEADS, INITIAL_LISTS } from '../src/data/presetLists.js';
 import {
   CRM_STATE_VERSION,
+  DEFAULT_WORKSPACE_ID,
   INITIAL_ARGUMENTS,
   normalizePersistedState,
   type CrmPersistedState,
@@ -12,12 +13,21 @@ import {
 
 export type StorageMode = 'kv' | 'ephemeral' | 'filesystem';
 
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  createdAt: string;
+  isPlatformDefault?: boolean;
+}
+
 export interface StoredUser {
   id: string;
   name: string;
   username: string;
   role: string;
   permissions?: UserPermissions;
+  workspaceId: string;
+  isPlatformOwner?: boolean;
   salt: string;
   passwordHash: string;
   createdAt: string;
@@ -35,13 +45,29 @@ export interface StorageOptions {
 export interface LeadRadarStorage {
   readonly mode: StorageMode;
   readonly isPersistent: boolean;
-  readState(): Promise<CrmPersistedState>;
-  writeState(state: CrmPersistedState): Promise<void>;
+  readWorkspaces(): Promise<WorkspaceRecord[]>;
+  writeWorkspaces(workspaces: WorkspaceRecord[]): Promise<void>;
+  readState(workspaceId?: string): Promise<CrmPersistedState>;
+  writeState(state: CrmPersistedState, workspaceId?: string): Promise<void>;
+  deleteState(workspaceId: string): Promise<void>;
   readUsers(): Promise<StoredUser[]>;
   writeUsers(users: StoredUser[]): Promise<void>;
 }
 
-function createInitialSeedState(): CrmPersistedState {
+export function createSeedState(includeSampleData: boolean): CrmPersistedState {
+  if (!includeSampleData) {
+    return normalizePersistedState(
+      {
+        lists: [],
+        leads: [],
+        argumentsDb: INITIAL_ARGUMENTS,
+        updatedAt: 0,
+        version: CRM_STATE_VERSION,
+      },
+      [],
+      [],
+    );
+  }
   return normalizePersistedState(
     {
       lists: INITIAL_LISTS,
@@ -53,6 +79,54 @@ function createInitialSeedState(): CrmPersistedState {
     INITIAL_LISTS,
     INITIAL_LEADS,
   );
+}
+
+function sanitizeWorkspaceId(workspaceId?: string): string {
+  const clean = (workspaceId || DEFAULT_WORKSPACE_ID).trim();
+  if (!clean) return DEFAULT_WORKSPACE_ID;
+  return clean.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+function normalizeStoredUsers(raw: unknown): StoredUser[] {
+  if (!Array.isArray(raw)) return [];
+  let hasOwner = raw.some(
+    (u) => u && typeof u === 'object' && Boolean((u as StoredUser).isPlatformOwner),
+  );
+  return raw
+    .filter((u): u is Partial<StoredUser> => Boolean(u && typeof u === 'object'))
+    .map((u) => {
+      const workspaceId = sanitizeWorkspaceId(u.workspaceId);
+      const isAdmin = (u.role || '').trim().toLowerCase() === 'administrador';
+      let isPlatformOwner = Boolean(u.isPlatformOwner);
+      if (!hasOwner && isAdmin && workspaceId === DEFAULT_WORKSPACE_ID) {
+        isPlatformOwner = true;
+        hasOwner = true;
+      }
+      return {
+        id: String(u.id || ''),
+        name: String(u.name || ''),
+        username: String(u.username || ''),
+        role: String(u.role || 'Vendedor'),
+        permissions: u.permissions,
+        workspaceId,
+        isPlatformOwner,
+        salt: String(u.salt || ''),
+        passwordHash: String(u.passwordHash || ''),
+        createdAt: String(u.createdAt || new Date().toISOString()),
+      };
+    });
+}
+
+function normalizeWorkspaces(raw: unknown): WorkspaceRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((w): w is Partial<WorkspaceRecord> => Boolean(w && typeof w === 'object' && w.id))
+    .map((w) => ({
+      id: sanitizeWorkspaceId(w.id),
+      name: String(w.name || 'Conta Principal'),
+      createdAt: String(w.createdAt || new Date().toISOString()),
+      isPlatformDefault: Boolean(w.isPlatformDefault || w.id === DEFAULT_WORKSPACE_ID),
+    }));
 }
 
 function resolveKvCredentials(options: StorageOptions): { url: string; token: string } | null {
@@ -85,8 +159,14 @@ function createKvStorage(
   keyPrefix: string,
   fetchImpl: typeof fetch,
 ): LeadRadarStorage {
-  const stateKey = `${keyPrefix}:crm_state`;
   const usersKey = `${keyPrefix}:users`;
+  const workspacesKey = `${keyPrefix}:workspaces`;
+  const getStateKey = (workspaceId?: string) => {
+    const safeId = sanitizeWorkspaceId(workspaceId);
+    return safeId === DEFAULT_WORKSPACE_ID
+      ? `${keyPrefix}:crm_state`
+      : `${keyPrefix}:crm_state:${safeId}`;
+  };
 
   async function kvCommand(command: string[]): Promise<unknown> {
     const response = await fetchImpl(url, {
@@ -114,21 +194,45 @@ function createKvStorage(
     mode: 'kv',
     isPersistent: true,
 
-    async readState(): Promise<CrmPersistedState> {
-      const raw = await kvCommand(['GET', stateKey]);
-      if (typeof raw !== 'string' || !raw.trim()) {
-        return createInitialSeedState();
-      }
+    async readWorkspaces(): Promise<WorkspaceRecord[]> {
+      const raw = await kvCommand(['GET', workspacesKey]);
+      if (typeof raw !== 'string' || !raw.trim()) return [];
       try {
-        const parsed = JSON.parse(raw) as Partial<CrmPersistedState>;
-        return normalizePersistedState(parsed, INITIAL_LISTS, INITIAL_LEADS);
+        return normalizeWorkspaces(JSON.parse(raw));
       } catch {
-        return createInitialSeedState();
+        return [];
       }
     },
 
-    async writeState(state: CrmPersistedState): Promise<void> {
-      await kvCommand(['SET', stateKey, JSON.stringify(state)]);
+    async writeWorkspaces(workspaces: WorkspaceRecord[]): Promise<void> {
+      await kvCommand(['SET', workspacesKey, JSON.stringify(workspaces)]);
+    },
+
+    async readState(workspaceId?: string): Promise<CrmPersistedState> {
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      const isDefault = safeId === DEFAULT_WORKSPACE_ID;
+      const raw = await kvCommand(['GET', getStateKey(safeId)]);
+      if (typeof raw !== 'string' || !raw.trim()) {
+        return createSeedState(isDefault);
+      }
+      try {
+        const parsed = JSON.parse(raw) as Partial<CrmPersistedState>;
+        return normalizePersistedState(
+          parsed,
+          isDefault ? INITIAL_LISTS : [],
+          isDefault ? INITIAL_LEADS : [],
+        );
+      } catch {
+        return createSeedState(isDefault);
+      }
+    },
+
+    async writeState(state: CrmPersistedState, workspaceId?: string): Promise<void> {
+      await kvCommand(['SET', getStateKey(workspaceId), JSON.stringify(state)]);
+    },
+
+    async deleteState(workspaceId: string): Promise<void> {
+      await kvCommand(['DEL', getStateKey(workspaceId)]);
     },
 
     async readUsers(): Promise<StoredUser[]> {
@@ -137,8 +241,7 @@ function createKvStorage(
         return [];
       }
       try {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? (parsed as StoredUser[]) : [];
+        return normalizeStoredUsers(JSON.parse(raw));
       } catch {
         return [];
       }
@@ -151,12 +254,19 @@ function createKvStorage(
 }
 
 function createFileStorage(dataDir: string, mode: 'filesystem' | 'ephemeral'): LeadRadarStorage {
-  const stateFile = path.join(dataDir, 'crm_state.json');
   const usersFile = path.join(dataDir, 'users.json');
+  const workspacesFile = path.join(dataDir, 'workspaces.json');
+  const getStateFile = (workspaceId?: string) => {
+    const safeId = sanitizeWorkspaceId(workspaceId);
+    return safeId === DEFAULT_WORKSPACE_ID
+      ? path.join(dataDir, 'crm_state.json')
+      : path.join(dataDir, `crm_state_${safeId}.json`);
+  };
 
-  // In-memory mirror keeps warm serverless instances fast and resilient even if /tmp is constrained
-  let memoryState: CrmPersistedState | null = null;
+  // In-memory mirrors keep warm serverless instances fast and resilient
+  const memoryStates = new Map<string, CrmPersistedState>();
   let memoryUsers: StoredUser[] | null = null;
+  let memoryWorkspaces: WorkspaceRecord[] | null = null;
 
   function ensureDir(): boolean {
     try {
@@ -173,26 +283,62 @@ function createFileStorage(dataDir: string, mode: 'filesystem' | 'ephemeral'): L
     mode,
     isPersistent: mode === 'filesystem',
 
-    async readState(): Promise<CrmPersistedState> {
+    async readWorkspaces(): Promise<WorkspaceRecord[]> {
+      if (ensureDir() && fs.existsSync(workspacesFile)) {
+        try {
+          const raw = fs.readFileSync(workspacesFile, 'utf-8');
+          const normalized = normalizeWorkspaces(JSON.parse(raw));
+          memoryWorkspaces = normalized;
+          return normalized;
+        } catch {
+          // Fall through to memory
+        }
+      }
+      return memoryWorkspaces ? [...memoryWorkspaces] : [];
+    },
+
+    async writeWorkspaces(workspaces: WorkspaceRecord[]): Promise<void> {
+      memoryWorkspaces = [...workspaces];
+      if (ensureDir()) {
+        try {
+          fs.writeFileSync(workspacesFile, JSON.stringify(workspaces, null, 2), 'utf-8');
+        } catch {
+          if (mode === 'filesystem') {
+            throw new Error('Não foi possível salvar workspaces.json no diretório de dados.');
+          }
+        }
+      }
+    },
+
+    async readState(workspaceId?: string): Promise<CrmPersistedState> {
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      const isDefault = safeId === DEFAULT_WORKSPACE_ID;
+      const stateFile = getStateFile(safeId);
+
       if (ensureDir() && fs.existsSync(stateFile)) {
         try {
           const raw = fs.readFileSync(stateFile, 'utf-8');
           const parsed = JSON.parse(raw) as Partial<CrmPersistedState>;
-          const normalized = normalizePersistedState(parsed, INITIAL_LISTS, INITIAL_LEADS);
-          memoryState = normalized;
+          const normalized = normalizePersistedState(
+            parsed,
+            isDefault ? INITIAL_LISTS : [],
+            isDefault ? INITIAL_LEADS : [],
+          );
+          memoryStates.set(safeId, normalized);
           return normalized;
         } catch {
           // Fall through to memory/seed state
         }
       }
 
-      if (memoryState) {
-        return memoryState;
+      const cached = memoryStates.get(safeId);
+      if (cached) {
+        return cached;
       }
 
-      const initial = createInitialSeedState();
-      memoryState = initial;
-      if (mode === 'filesystem' && ensureDir()) {
+      const initial = createSeedState(isDefault);
+      memoryStates.set(safeId, initial);
+      if (mode === 'filesystem' && isDefault && ensureDir()) {
         try {
           fs.writeFileSync(stateFile, JSON.stringify(initial, null, 2), 'utf-8');
         } catch {
@@ -202,16 +348,31 @@ function createFileStorage(dataDir: string, mode: 'filesystem' | 'ephemeral'): L
       return initial;
     },
 
-    async writeState(state: CrmPersistedState): Promise<void> {
-      memoryState = state;
+    async writeState(state: CrmPersistedState, workspaceId?: string): Promise<void> {
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      const stateFile = getStateFile(safeId);
+      memoryStates.set(safeId, state);
       if (ensureDir()) {
         try {
           fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf-8');
         } catch {
           if (mode === 'filesystem') {
-            throw new Error('Não foi possível salvar crm_state.json no diretório de dados.');
+            throw new Error('Não foi possível salvar o estado do CRM no diretório de dados.');
           }
         }
+      }
+    },
+
+    async deleteState(workspaceId: string): Promise<void> {
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      memoryStates.delete(safeId);
+      const stateFile = getStateFile(safeId);
+      try {
+        if (fs.existsSync(stateFile)) {
+          fs.unlinkSync(stateFile);
+        }
+      } catch {
+        // Ignore cleanup errors
       }
     },
 
@@ -219,11 +380,9 @@ function createFileStorage(dataDir: string, mode: 'filesystem' | 'ephemeral'): L
       if (ensureDir() && fs.existsSync(usersFile)) {
         try {
           const raw = fs.readFileSync(usersFile, 'utf-8');
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            memoryUsers = parsed as StoredUser[];
-            return memoryUsers;
-          }
+          const normalized = normalizeStoredUsers(JSON.parse(raw));
+          memoryUsers = normalized;
+          return normalized;
         } catch {
           // Fall through to memory
         }

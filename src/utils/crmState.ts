@@ -25,6 +25,12 @@ export interface CrmPersistedState {
 
 export const CRM_STATE_VERSION = 2;
 export const CRM_STORAGE_KEY = 'leadradar_gmn_crm_state_v1';
+export const DEFAULT_WORKSPACE_ID = 'ws-principal';
+
+export function getWorkspaceStorageKey(workspaceId?: string | null): string {
+  const clean = (workspaceId || DEFAULT_WORKSPACE_ID).trim() || DEFAULT_WORKSPACE_ID;
+  return `leadradar_gmn_crm_state_v2::${clean}`;
+}
 
 export const INITIAL_ARGUMENTS: ArgumentEntry[] = [
   {

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Loader2,
   Lock,
@@ -12,22 +13,32 @@ import type { UserProfilePublic } from '../types/lead';
 import { validateStrongPassword, validateUsername } from '../utils/authUtils';
 
 interface LoginGateScreenProps {
-  onAuthenticated: (user: UserProfilePublic, token: string) => void;
+  onAuthenticated: (
+    user: UserProfilePublic,
+    token: string,
+    storageInfo?: { storageMode?: string; isPersistent?: boolean },
+  ) => void;
   logoutNotice?: string | null;
+  initialHasProfiles?: boolean | null;
+  initialStorageMode?: string | null;
 }
 
 export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
   onAuthenticated,
   logoutNotice,
+  initialHasProfiles = null,
+  initialStorageMode = null,
 }) => {
-  const [statusLoading, setStatusLoading] = useState(true);
-  const [hasProfiles, setHasProfiles] = useState(true);
+  const [statusLoading, setStatusLoading] = useState(initialHasProfiles === null);
+  const [hasProfiles, setHasProfiles] = useState(initialHasProfiles ?? true);
+  const [storageMode, setStorageMode] = useState<string | null>(initialStorageMode);
 
   // Login fields
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
 
   // First-run admin setup fields
+  const [workspaceName, setWorkspaceName] = useState('Conta Principal');
   const [adminName, setAdminName] = useState('');
   const [adminUsername, setAdminUsername] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
@@ -38,13 +49,36 @@ export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
   const pwdCheck = validateStrongPassword(adminPassword);
 
   useEffect(() => {
+    if (initialHasProfiles !== null) {
+      setHasProfiles(initialHasProfiles);
+      setStorageMode(initialStorageMode);
+      setStatusLoading(false);
+      return;
+    }
+
     let active = true;
-    fetch('/api/auth/status')
+    fetch('/api/auth/status', { credentials: 'same-origin' })
       .then((res) => (res.ok ? res.json() : { hasProfiles: true }))
-      .then((data: { hasProfiles?: boolean }) => {
-        if (!active) return;
-        setHasProfiles(Boolean(data.hasProfiles));
-      })
+      .then(
+        (data: {
+          hasProfiles?: boolean;
+          currentUser?: UserProfilePublic | null;
+          token?: string;
+          storageMode?: string;
+          isPersistent?: boolean;
+        }) => {
+          if (!active) return;
+          if (data.currentUser && data.token) {
+            onAuthenticated(data.currentUser, data.token, {
+              storageMode: data.storageMode,
+              isPersistent: data.isPersistent,
+            });
+            return;
+          }
+          setHasProfiles(Boolean(data.hasProfiles));
+          setStorageMode(data.storageMode || null);
+        },
+      )
       .catch(() => {
         if (active) setHasProfiles(true);
       })
@@ -55,7 +89,7 @@ export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
     return () => {
       active = false;
     };
-  }, []);
+  }, [initialHasProfiles, initialStorageMode, onAuthenticated]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -64,6 +98,7 @@ export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
     try {
       const res = await fetch('/api/auth/login', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           username: username.trim(),
@@ -105,8 +140,10 @@ export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
     try {
       const res = await fetch('/api/auth/register', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          workspaceName: workspaceName.trim() || 'Conta Principal',
           name: adminName.trim(),
           username: adminUsername.trim(),
           password: adminPassword,
@@ -147,6 +184,21 @@ export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
           </p>
         </div>
 
+        {storageMode === 'ephemeral' && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <div>
+              <p className="font-bold">Servidor sem banco de dados conectado</p>
+              <p className="mt-0.5 text-amber-900/90">
+                Sua sessão fica salva neste navegador, mas em modo serverless temporário da Vercel o servidor reinicia usuários ao esfriar. Conecte o banco de dados para persistência permanente em nuvem.
+              </p>
+            </div>
+          </div>
+        )}
+
         {logoutNotice && (
           <div
             role="status"
@@ -167,11 +219,25 @@ export const LoginGateScreen: React.FC<LoginGateScreenProps> = ({
               <div className="flex items-start gap-2.5 rounded-lg border border-blue-200 bg-blue-50/70 p-3 text-xs text-blue-950">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
                 <div>
-                  <p className="font-bold">Primeiro Acesso — Criar Administrador</p>
+                  <p className="font-bold">Primeiro Acesso — Criar Administrador Principal</p>
                   <p className="mt-0.5 text-blue-900/80">
-                    Crie o perfil principal de Administrador para proteger sua base. Depois, você poderá criar usuários Vendedores e definir exatamente o que cada um pode ver.
+                    Crie o perfil Administrador da plataforma. Depois, você poderá criar usuários da sua equipe e também contas separadas para novos clientes.
                   </p>
                 </div>
+              </div>
+
+              <div>
+                <label htmlFor="setup-workspace-name" className="block text-xs font-semibold text-slate-700">
+                  Nome da sua empresa / conta
+                </label>
+                <input
+                  id="setup-workspace-name"
+                  type="text"
+                  value={workspaceName}
+                  onChange={(e) => setWorkspaceName(e.target.value)}
+                  placeholder="Ex.: Agência LeadRadar"
+                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+                />
               </div>
 
               <div>

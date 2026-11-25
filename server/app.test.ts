@@ -313,6 +313,175 @@ test('ADMIN_USERNAME and ADMIN_PASSWORD env vars bootstrap an Admin account on c
   }
 });
 
+test('HttpOnly cookie restores session across reloads and ephemeral cold starts without asking to recreate Admin', async () => {
+  const tmpDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-cookie-1-'));
+  const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-cookie-2-'));
+  const sharedSecret = 'cookie-shared-secret-abcdef123456';
+
+  try {
+    const storage1 = createStorage({ dataDir: tmpDir1, isVercel: true, kvUrl: '', kvToken: '' });
+    const app1 = createApiApp({ storage: storage1, sessionSecret: sharedSecret });
+    let cookiePair = '';
+
+    await withServer(app1, async (baseUrl) => {
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspaceName: 'Agência Aldo',
+          name: 'Aldo Melo',
+          username: 'aldo.cookie',
+          password: 'Password@123',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const setCookie = regRes.headers.get('set-cookie') || '';
+      assert.ok(setCookie.includes('leadradar_session='));
+      assert.ok(setCookie.includes('HttpOnly'));
+      cookiePair = setCookie.split(';')[0];
+    });
+
+    // Cold-start instance with empty /tmp still recognizes cookie session and never asks to recreate Admin
+    const storage2 = createStorage({ dataDir: tmpDir2, isVercel: true, kvUrl: '', kvToken: '' });
+    const app2 = createApiApp({ storage: storage2, sessionSecret: sharedSecret });
+
+    await withServer(app2, async (baseUrl) => {
+      const statusRes = await fetch(`${baseUrl}/api/auth/status`, {
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(statusRes.status, 200);
+      const status = (await statusRes.json()) as {
+        hasProfiles: boolean;
+        currentUser: { username: string; workspaceName?: string; isPlatformOwner?: boolean } | null;
+        token?: string;
+      };
+      assert.equal(status.hasProfiles, true);
+      assert.equal(status.currentUser?.username, 'aldo.cookie');
+      assert.equal(status.currentUser?.workspaceName, 'Agência Aldo');
+      assert.equal(status.currentUser?.isPlatformOwner, true);
+      assert.ok(status.token);
+
+      const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Cookie: cookiePair },
+      });
+      assert.equal(logoutRes.status, 200);
+      assert.ok((logoutRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
+    });
+  } finally {
+    fs.rmSync(tmpDir1, { recursive: true, force: true });
+    fs.rmSync(tmpDir2, { recursive: true, force: true });
+  }
+});
+
+test('Multi-tenant client workspaces completely isolate leads, lists, and team users', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-tenant-'));
+  try {
+    const storage = createStorage({ dataDir: tmpDir, isVercel: false, kvUrl: '', kvToken: '' });
+    const app = createApiApp({ storage, sessionSecret: 'tenant-secret-123456' });
+
+    await withServer(app, async (baseUrl) => {
+      // 1. Register Platform Owner in default workspace
+      const ownerReg = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          workspaceName: 'LeadRadar Matriz',
+          name: 'Aldo Dono',
+          username: 'aldo.dono',
+          password: 'Password@123',
+        }),
+      });
+      assert.equal(ownerReg.status, 201);
+      const ownerData = (await ownerReg.json()) as {
+        token: string;
+        user: { id: string; isPlatformOwner?: boolean; workspaceId?: string };
+      };
+      assert.equal(ownerData.user.isPlatformOwner, true);
+
+      const ownerHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${ownerData.token}`,
+      };
+
+      // 2. Create an isolated client workspace (clean CRM, no sample leads)
+      const createWsRes = await fetch(`${baseUrl}/api/workspaces`, {
+        method: 'POST',
+        headers: ownerHeaders,
+        body: JSON.stringify({
+          workspaceName: 'Cliente Beta Ltda',
+          adminName: 'Beatriz Cliente',
+          username: 'bia.beta',
+          password: 'Password@123',
+          includeSampleData: false,
+        }),
+      });
+      assert.equal(createWsRes.status, 201);
+      const wsCreated = (await createWsRes.json()) as {
+        workspace: { id: string; name: string };
+        adminUser: { id: string; workspaceId?: string; isPlatformOwner?: boolean };
+      };
+      assert.equal(wsCreated.workspace.name, 'Cliente Beta Ltda');
+      assert.equal(wsCreated.adminUser.isPlatformOwner, false);
+      assert.notEqual(wsCreated.adminUser.workspaceId, ownerData.user.workspaceId);
+
+      // 3. Client Admin logs in and gets a completely empty, isolated CRM
+      const clientLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'bia.beta', password: 'Password@123' }),
+      });
+      assert.equal(clientLogin.status, 200);
+      const clientSession = (await clientLogin.json()) as { token: string };
+      const clientHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${clientSession.token}`,
+      };
+
+      const clientStateRes = await fetch(`${baseUrl}/api/state`, { headers: clientHeaders });
+      const clientState = (await clientStateRes.json()) as { lists: unknown[]; leads: unknown[] };
+      assert.equal(clientState.lists.length, 0);
+      assert.equal(clientState.leads.length, 0);
+
+      // Owner's workspace still has its own leads untouched
+      const ownerStateRes = await fetch(`${baseUrl}/api/state`, { headers: ownerHeaders });
+      const ownerState = (await ownerStateRes.json()) as { lists: unknown[]; leads: unknown[] };
+      assert.ok(ownerState.leads.length > 0);
+
+      // 4. Client Admin can only see users in their own workspace & cannot access /api/workspaces
+      const clientProfilesRes = await fetch(`${baseUrl}/api/auth/profiles`, { headers: clientHeaders });
+      const clientProfiles = (await clientProfilesRes.json()) as { profiles: Array<{ username: string }> };
+      assert.deepEqual(
+        clientProfiles.profiles.map((p) => p.username),
+        ['bia.beta'],
+      );
+
+      const forbiddenWsList = await fetch(`${baseUrl}/api/workspaces`, { headers: clientHeaders });
+      assert.equal(forbiddenWsList.status, 403);
+
+      const crossTenantDelete = await fetch(
+        `${baseUrl}/api/auth/profiles/${encodeURIComponent(ownerData.user.id)}`,
+        { method: 'DELETE', headers: clientHeaders },
+      );
+      assert.equal(crossTenantDelete.status, 404);
+
+      // 5. Platform Owner can list and delete the client workspace
+      const wsListRes = await fetch(`${baseUrl}/api/workspaces`, { headers: ownerHeaders });
+      assert.equal(wsListRes.status, 200);
+      const wsList = (await wsListRes.json()) as { workspaces: Array<{ id: string }> };
+      assert.equal(wsList.workspaces.length, 2);
+
+      const delWsRes = await fetch(
+        `${baseUrl}/api/workspaces/${encodeURIComponent(wsCreated.workspace.id)}`,
+        { method: 'DELETE', headers: ownerHeaders },
+      );
+      assert.equal(delWsRes.status, 200);
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Vercel serverless entry point (api/index.ts) exports a valid Express request handler', async () => {
   const mod = await import('../api/index.js');
   assert.equal(typeof mod.default, 'function');

@@ -1,9 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Building2,
   CheckCircle2,
+  Database,
   KeyRound,
   Lock,
   LogOut,
+  Plus,
   Save,
   Shield,
   ShieldCheck,
@@ -13,7 +16,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import type { UserPermissions, UserProfilePublic } from '../types/lead';
+import type { UserPermissions, UserProfilePublic, WorkspaceSummary } from '../types/lead';
 import {
   ADMIN_PERMISSIONS,
   DEFAULT_SELLER_PERMISSIONS,
@@ -27,16 +30,31 @@ import {
 interface ProfileAuthViewProps {
   currentUser: UserProfilePublic;
   authToken: string;
+  storageMode?: string | null;
+  isPersistent?: boolean;
   onLogout: () => void;
 }
 
 export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
   currentUser,
   authToken,
+  storageMode = null,
+  isPersistent = true,
   onLogout,
 }) => {
   const userIsAdmin = isAdminRole(currentUser.role);
+  const isPlatformOwner = Boolean(currentUser.isPlatformOwner);
   const [profiles, setProfiles] = useState<UserProfilePublic[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+
+  // Create separate client workspace state (Platform Owner only)
+  const [clientWsName, setClientWsName] = useState('');
+  const [clientAdminName, setClientAdminName] = useState('');
+  const [clientUsername, setClientUsername] = useState('');
+  const [clientPassword, setClientPassword] = useState('');
+  const [clientIncludeSamples, setClientIncludeSamples] = useState(false);
+  const [creatingClient, setCreatingClient] = useState(false);
+  const [confirmDeleteWsId, setConfirmDeleteWsId] = useState<string | null>(null);
 
   // Create team member state (Admin only)
   const [regName, setRegName] = useState('');
@@ -65,6 +83,7 @@ export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
 
   const regPwdCheck = validateStrongPassword(regPassword);
   const newPwdCheck = validateStrongPassword(newPassword);
+  const clientPwdCheck = validateStrongPassword(clientPassword);
 
   const telaDefs = PERMISSION_DEFINITIONS.filter((d) => d.group === 'telas');
   const acaoDefs = PERMISSION_DEFINITIONS.filter(
@@ -75,6 +94,7 @@ export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
     if (!userIsAdmin) return;
     try {
       const res = await fetch('/api/auth/profiles', {
+        credentials: 'same-origin',
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
@@ -86,9 +106,107 @@ export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
     }
   };
 
+  const loadWorkspaces = async () => {
+    if (!isPlatformOwner) return;
+    try {
+      const res = await fetch('/api/workspaces', {
+        credentials: 'same-origin',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { workspaces: WorkspaceSummary[] };
+        setWorkspaces(data.workspaces || []);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     loadProfiles();
-  }, [authToken, userIsAdmin]);
+    loadWorkspaces();
+  }, [authToken, userIsAdmin, isPlatformOwner]);
+
+  const handleCreateClientWorkspace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const userCheck = validateUsername(clientUsername);
+    if (!userCheck.valid) {
+      setFeedback({ type: 'error', text: userCheck.message || 'Usuário inválido.' });
+      return;
+    }
+    if (!clientPwdCheck.valid) {
+      setFeedback({
+        type: 'error',
+        text: 'A senha da conta do cliente ainda não cumpre todos os requisitos de segurança.',
+      });
+      return;
+    }
+
+    setCreatingClient(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/workspaces', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          workspaceName: clientWsName.trim(),
+          adminName: clientAdminName.trim(),
+          username: clientUsername.trim(),
+          password: clientPassword,
+          includeSampleData: clientIncludeSamples,
+        }),
+      });
+      const data = (await res.json()) as {
+        workspace?: WorkspaceSummary;
+        adminUser?: UserProfilePublic;
+        error?: string;
+      };
+      if (!res.ok || !data.workspace) {
+        setFeedback({ type: 'error', text: data.error || 'Não foi possível criar a conta do cliente.' });
+        return;
+      }
+
+      setClientWsName('');
+      setClientAdminName('');
+      setClientUsername('');
+      setClientPassword('');
+      setClientIncludeSamples(false);
+      setFeedback({
+        type: 'success',
+        text: `Conta separada "${data.workspace.name}" criada! Acesso do cliente: @${data.adminUser?.username || ''}. Os leads e dados são 100% isolados.`,
+      });
+      await loadWorkspaces();
+    } catch {
+      setFeedback({ type: 'error', text: 'Erro de conexão ao criar conta de cliente.' });
+    } finally {
+      setCreatingClient(false);
+    }
+  };
+
+  const handleDeleteWorkspace = async (workspaceId: string) => {
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/workspaces/${encodeURIComponent(workspaceId)}`, {
+        method: 'DELETE',
+        credentials: 'same-origin',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setFeedback({ type: 'error', text: data.error || 'Erro ao excluir conta de cliente.' });
+        return;
+      }
+      setConfirmDeleteWsId(null);
+      setFeedback({ type: 'success', text: 'Conta de cliente removida com sucesso.' });
+      await loadWorkspaces();
+    } catch {
+      setFeedback({ type: 'error', text: 'Erro de conexão ao excluir conta de cliente.' });
+    }
+  };
 
   const handleRegRoleChange = (nextRole: 'Administrador' | 'Vendedor') => {
     setRegRole(nextRole);
@@ -300,7 +418,7 @@ export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
             {currentUser.name.slice(0, 2).toUpperCase()}
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-base font-bold text-slate-900">{currentUser.name}</h2>
               <span
                 className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
@@ -309,13 +427,31 @@ export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
                     : 'bg-slate-100 text-slate-700 border border-slate-200'
                 }`}
               >
-                {currentUser.role}
+                {isPlatformOwner ? 'Admin Principal (Plataforma)' : currentUser.role}
               </span>
+              {currentUser.workspaceName && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                  <Building2 className="h-3 w-3 text-slate-500" />
+                  {currentUser.workspaceName}
+                </span>
+              )}
+              {storageMode && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${
+                    isPersistent
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-amber-200 bg-amber-50 text-amber-900'
+                  }`}
+                >
+                  <Database className="h-3 w-3" />
+                  {isPersistent ? 'Armazenamento persistente' : 'Modo temporário (sem banco)'}
+                </span>
+              )}
             </div>
-            <p className="text-xs text-slate-500">
+            <p className="mt-0.5 text-xs text-slate-500">
               @{currentUser.username} ·{' '}
               {userIsAdmin
-                ? 'Acesso total a todas as telas, relatórios e permissões'
+                ? 'Acesso total a todas as telas, relatórios e permissões desta conta'
                 : `${countEnabledScreens(currentUser.permissions)} de ${telaDefs.length} telas liberadas`}
             </p>
           </div>
@@ -837,6 +973,178 @@ export const ProfileAuthView: React.FC<ProfileAuthViewProps> = ({
               </form>
             </section>
           </div>
+
+          {/* Contas de Clientes Separadas (Multi-Tenant / SaaS — somente Admin Principal) */}
+          {isPlatformOwner && (
+            <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                  <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                    <Building2 className="h-4 w-4 text-blue-700" />
+                    Contas de Clientes Separadas (Multi-Tenant / SaaS)
+                  </h3>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Crie ambientes 100% isolados para vender o LeadRadar a outros clientes. Cada conta tem seus próprios leads, listas, funil CRM, argumentos e vendedores, sem acesso aos dados de outras contas.
+                  </p>
+                </div>
+                <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-700">
+                  {workspaces.length} conta(s) ativa(s)
+                </span>
+              </div>
+
+              {/* Lista de contas existentes */}
+              {workspaces.length > 0 && (
+                <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+                  {workspaces.map((ws) => (
+                    <div
+                      key={ws.id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-slate-900">{ws.name}</span>
+                          {ws.isPlatformDefault ? (
+                            <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700">
+                              Conta Principal
+                            </span>
+                          ) : (
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                              Cliente Isolado
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-slate-500">
+                          Admin: {ws.adminUsername ? `@${ws.adminUsername}` : '—'} ·{' '}
+                          {ws.userCount ?? 0} usuário(s) · ID: <code className="font-mono">{ws.id}</code>
+                        </p>
+                      </div>
+
+                      {!ws.isPlatformDefault && (
+                        <div>
+                          {confirmDeleteWsId === ws.id ? (
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteWorkspace(ws.id)}
+                                className="rounded-md bg-red-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-red-700"
+                              >
+                                Confirmar exclusão
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteWsId(null)}
+                                className="rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                              >
+                                Cancelar
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteWsId(ws.id)}
+                              className="inline-flex items-center gap-1 rounded-md border border-red-200 px-2.5 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Remover Conta
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Formulário para criar nova conta isolada */}
+              <form
+                onSubmit={handleCreateClientWorkspace}
+                className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+              >
+                <p className="text-xs font-bold text-slate-900">
+                  Criar Nova Conta Isolada para Cliente
+                </p>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div>
+                    <label htmlFor="client-ws-name" className="block text-xs font-semibold text-slate-700">
+                      Nome da empresa / conta do cliente *
+                    </label>
+                    <input
+                      id="client-ws-name"
+                      type="text"
+                      value={clientWsName}
+                      onChange={(e) => setClientWsName(e.target.value)}
+                      placeholder="Ex.: Agência Impulso Digital"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="client-admin-name" className="block text-xs font-semibold text-slate-700">
+                      Nome do responsável (Admin da conta) *
+                    </label>
+                    <input
+                      id="client-admin-name"
+                      type="text"
+                      value={clientAdminName}
+                      onChange={(e) => setClientAdminName(e.target.value)}
+                      placeholder="Ex.: João Silva"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="client-username" className="block text-xs font-semibold text-slate-700">
+                      Usuário de login do cliente *
+                    </label>
+                    <input
+                      id="client-username"
+                      type="text"
+                      value={clientUsername}
+                      onChange={(e) => setClientUsername(e.target.value)}
+                      placeholder="ex.: joao.impulso"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="client-password" className="block text-xs font-semibold text-slate-700">
+                      Senha inicial segura *
+                    </label>
+                    <input
+                      id="client-password"
+                      type="password"
+                      autoComplete="new-password"
+                      value={clientPassword}
+                      onChange={(e) => setClientPassword(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
+                      required
+                    />
+                  </div>
+                </div>
+
+                {renderPasswordRules(clientPwdCheck)}
+
+                <label className="flex items-center gap-2 text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={clientIncludeSamples}
+                    onChange={(e) => setClientIncludeSamples(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                  />
+                  <span>Incluir listas e leads de exemplo nesta nova conta (desmarque para começar zerada)</span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={creatingClient || !clientPwdCheck.valid}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {creatingClient ? 'Criando conta...' : 'Criar Conta de Cliente Isolada'}
+                </button>
+              </form>
+            </section>
+          )}
         </>
       )}
     </div>

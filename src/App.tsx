@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   BookOpen,
+  Building2,
   CalendarClock,
   Contact,
   Download,
@@ -9,6 +11,7 @@ import {
   Kanban,
   Layers,
   List as ListIcon,
+  Loader2,
   LogOut,
   Map as MapIcon,
   Menu,
@@ -36,9 +39,11 @@ import {
 import {
   CRM_STATE_VERSION,
   CRM_STORAGE_KEY,
+  DEFAULT_WORKSPACE_ID,
   applyLeadStageChange,
   createInitialPersistedState,
   deleteListFromState,
+  getWorkspaceStorageKey,
   isLeadInCrmFunnel,
   mergeBackupIntoState,
   mergeProspectedResults,
@@ -69,33 +74,43 @@ type ActiveSection = AppSectionId;
 
 type NeedFilter = 'todos' | 'sem_site' | 'sem_redes' | 'gmn_parado' | 'nao_contatados';
 
-function readLocalCrmState(): CrmPersistedState | null {
+function readLocalCrmState(workspaceId?: string | null): CrmPersistedState | null {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return null;
-    const raw = window.localStorage.getItem(CRM_STORAGE_KEY);
+    const wsId = (workspaceId || DEFAULT_WORKSPACE_ID).trim() || DEFAULT_WORKSPACE_ID;
+    const isDefault = wsId === DEFAULT_WORKSPACE_ID;
+    const scopedKey = getWorkspaceStorageKey(wsId);
+    const raw =
+      window.localStorage.getItem(scopedKey) ??
+      (isDefault ? window.localStorage.getItem(CRM_STORAGE_KEY) : null);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<CrmPersistedState>;
     if (!Array.isArray(parsed.lists) || !Array.isArray(parsed.leads)) return null;
-    return normalizePersistedState(parsed, INITIAL_LISTS, INITIAL_LEADS);
+    return normalizePersistedState(
+      parsed,
+      isDefault ? INITIAL_LISTS : [],
+      isDefault ? INITIAL_LEADS : [],
+    );
   } catch {
     return null;
   }
 }
 
-function writeLocalCrmState(state: CrmPersistedState): void {
+function writeLocalCrmState(state: CrmPersistedState, workspaceId?: string | null): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(CRM_STORAGE_KEY, JSON.stringify(state));
+    const scopedKey = getWorkspaceStorageKey(workspaceId);
+    window.localStorage.setItem(scopedKey, JSON.stringify(state));
   } catch {
     // Ignore storage quota errors cleanly
   }
 }
 
 export default function App() {
-  const initialState = useMemo(() => {
-    const local = readLocalCrmState();
-    return local ?? createInitialPersistedState(INITIAL_LISTS, INITIAL_LEADS, 0);
-  }, []);
+  const initialState = useMemo(
+    () => createInitialPersistedState(INITIAL_LISTS, INITIAL_LEADS, 0),
+    [],
+  );
 
   const [crmState, setCrmState] = useState<CrmPersistedState>(initialState);
   const stateRef = useRef<CrmPersistedState>(initialState);
@@ -104,15 +119,24 @@ export default function App() {
   const lists = crmState.lists;
   const leads = crmState.leads;
   const argumentsDb = crmState.argumentsDb;
-  const [isLoaded, setIsLoaded] = useState(() => readLocalCrmState() !== null);
+  const [isLoaded, setIsLoaded] = useState(false);
   const [confirmDeleteSelectedList, setConfirmDeleteSelectedList] = useState(false);
 
-  // Auth session lives strictly in React memory (never localStorage)
+  // Auth session restored automatically from HttpOnly cookie via /api/auth/status
+  const [authBooting, setAuthBooting] = useState(true);
+  const [initialHasProfiles, setInitialHasProfiles] = useState<boolean | null>(null);
+  const [storageMode, setStorageMode] = useState<string | null>(null);
+  const [isPersistentStorage, setIsPersistentStorage] = useState<boolean>(true);
+  const [ephemeralBannerDismissed, setEphemeralBannerDismissed] = useState(false);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
+
   const [currentUser, setCurrentUser] = useState<UserProfilePublic | null>(null);
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [logoutNotice, setLogoutNotice] = useState<string | null>(null);
   const authTokenRef = useRef<string | null>(null);
   authTokenRef.current = authToken;
+  const workspaceIdRef = useRef<string>(DEFAULT_WORKSPACE_ID);
+  workspaceIdRef.current = currentUser?.workspaceId || DEFAULT_WORKSPACE_ID;
 
   const [mapsApiKey, setMapsApiKey] = useState<string>(
     import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '',
@@ -138,6 +162,55 @@ export default function App() {
 
   const notifiedFollowUpsRef = useRef<Set<string>>(new Set());
 
+  // Restore active HttpOnly cookie session on initial load so reloads don't force re-login
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/status', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            hasProfiles?: boolean;
+            currentUser?: UserProfilePublic | null;
+            token?: string;
+            storageMode?: string;
+            isPersistent?: boolean;
+          } | null,
+        ) => {
+          if (!active || !data) return;
+          setInitialHasProfiles(Boolean(data.hasProfiles));
+          if (data.storageMode) setStorageMode(data.storageMode);
+          if (typeof data.isPersistent === 'boolean') setIsPersistentStorage(data.isPersistent);
+
+          if (data.currentUser && data.token) {
+            const wsId = data.currentUser.workspaceId || DEFAULT_WORKSPACE_ID;
+            const localWs = readLocalCrmState(wsId);
+            if (localWs) {
+              stateRef.current = localWs;
+              setCrmState(localWs);
+            } else if (wsId !== DEFAULT_WORKSPACE_ID) {
+              const clean = createInitialPersistedState([], [], 0);
+              stateRef.current = clean;
+              setCrmState(clean);
+            }
+            setCurrentUser(data.currentUser);
+            setAuthToken(data.token);
+            setActiveSection(getFirstAllowedSection(data.currentUser));
+          }
+        },
+      )
+      .catch(() => {
+        if (active) setInitialHasProfiles(true);
+      })
+      .finally(() => {
+        if (active) setAuthBooting(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Listen to Google Maps Demo Key quota exceeded events
   useEffect(() => {
     const handleQuota = () => setQuotaExceeded(true);
@@ -150,13 +223,26 @@ export default function App() {
     if (!token) return;
     fetch('/api/state', {
       method: 'PUT',
+      credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
       keepalive: true,
       body: JSON.stringify(nextState),
-    }).catch(() => {});
+    })
+      .then((res) => {
+        if (res.ok) {
+          setSyncWarning(null);
+        } else if (res.status === 401) {
+          setSyncWarning('Sessão expirada ao sincronizar. Faça login novamente.');
+        } else {
+          setSyncWarning('Alterações salvas localmente, mas falhou a sincronização com o servidor.');
+        }
+      })
+      .catch(() => {
+        setSyncWarning('Sem conexão com o servidor. Alterações mantidas localmente neste navegador.');
+      });
   }, []);
 
   const commitState = useCallback(
@@ -169,24 +255,26 @@ export default function App() {
       };
       stateRef.current = stamped;
       setCrmState(stamped);
-      writeLocalCrmState(stamped);
+      writeLocalCrmState(stamped, workspaceIdRef.current);
       pushStateToServer(stamped);
       return stamped;
     },
     [pushStateToServer],
   );
 
-  // Hydrate CRM state & config ONLY after the user is authenticated with a valid Bearer token
+  // Hydrate CRM state & config ONLY after the user is authenticated with a valid session
   useEffect(() => {
-    if (!authToken) return;
+    if (!authToken || !currentUser) return;
     let active = true;
+    const wsId = currentUser.workspaceId || DEFAULT_WORKSPACE_ID;
+    const isDefaultWs = wsId === DEFAULT_WORKSPACE_ID;
 
     async function hydrate() {
       try {
         const headers = { Authorization: `Bearer ${authToken}` };
         const [stateRes, configRes] = await Promise.all([
-          fetch('/api/state', { headers }),
-          fetch('/api/config', { headers }),
+          fetch('/api/state', { headers, credentials: 'same-origin' }),
+          fetch('/api/config', { headers, credentials: 'same-origin' }),
         ]);
 
         if (!active) return;
@@ -199,34 +287,49 @@ export default function App() {
         }
 
         if (configRes.ok) {
-          const cfg = (await configRes.json()) as { mapsApiKey?: string | null };
+          const cfg = (await configRes.json()) as {
+            mapsApiKey?: string | null;
+            storageMode?: string;
+            isPersistent?: boolean;
+          };
           if (cfg.mapsApiKey) {
             setMapsApiKey((curr) => curr || cfg.mapsApiKey || '');
           }
+          if (cfg.storageMode) setStorageMode(cfg.storageMode);
+          if (typeof cfg.isPersistent === 'boolean') setIsPersistentStorage(cfg.isPersistent);
         }
 
         if (stateRes.ok) {
           const data = (await stateRes.json()) as Partial<CrmPersistedState>;
           const serverState =
             Array.isArray(data.lists) && Array.isArray(data.leads)
-              ? normalizePersistedState(data, INITIAL_LISTS, INITIAL_LEADS)
+              ? normalizePersistedState(
+                  data,
+                  isDefaultWs ? INITIAL_LISTS : [],
+                  isDefaultWs ? INITIAL_LEADS : [],
+                )
               : null;
-          const localState = readLocalCrmState();
-          const fallback = createInitialPersistedState(INITIAL_LISTS, INITIAL_LEADS, 0);
+          const localState = readLocalCrmState(wsId);
+          const fallback = createInitialPersistedState(
+            isDefaultWs ? INITIAL_LISTS : [],
+            isDefaultWs ? INITIAL_LEADS : [],
+            0,
+          );
           const reconciled = reconcileCrmState(localState, serverState, fallback);
 
           stateRef.current = reconciled.state;
           setCrmState(reconciled.state);
+          setSyncWarning(null);
 
           if (reconciled.shouldSyncToLocal) {
-            writeLocalCrmState(reconciled.state);
+            writeLocalCrmState(reconciled.state, wsId);
           }
           if (reconciled.shouldSyncToServer) {
             pushStateToServer(reconciled.state);
           }
         }
       } catch {
-        // Keep localStorage or initial preset data gracefully
+        // Keep workspace-scoped localStorage or fallback data gracefully
       } finally {
         if (active) setIsLoaded(true);
       }
@@ -236,7 +339,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authToken, pushStateToServer]);
+  }, [authToken, currentUser?.id, currentUser?.workspaceId, pushStateToServer]);
 
   // Keep activeSection within user's permitted screens whenever user changes
   useEffect(() => {
@@ -246,22 +349,50 @@ export default function App() {
     }
   }, [currentUser, activeSection]);
 
-  const handleAuthenticated = useCallback((user: UserProfilePublic, token: string) => {
-    setLogoutNotice(null);
-    setCurrentUser(user);
-    setAuthToken(token);
-    setActiveSection(getFirstAllowedSection(user));
-  }, []);
+  const handleAuthenticated = useCallback(
+    (
+      user: UserProfilePublic,
+      token: string,
+      storageInfo?: { storageMode?: string; isPersistent?: boolean },
+    ) => {
+      const wsId = user.workspaceId || DEFAULT_WORKSPACE_ID;
+      const isDefaultWs = wsId === DEFAULT_WORKSPACE_ID;
+      const localWs = readLocalCrmState(wsId);
+      const nextInitial =
+        localWs ??
+        createInitialPersistedState(
+          isDefaultWs ? INITIAL_LISTS : [],
+          isDefaultWs ? INITIAL_LEADS : [],
+          0,
+        );
+
+      stateRef.current = nextInitial;
+      setCrmState(nextInitial);
+      setIsLoaded(false);
+      setSyncWarning(null);
+      setLogoutNotice(null);
+      setInitialHasProfiles(true);
+      if (storageInfo?.storageMode) setStorageMode(storageInfo.storageMode);
+      if (typeof storageInfo?.isPersistent === 'boolean') {
+        setIsPersistentStorage(storageInfo.isPersistent);
+      }
+      setCurrentUser(user);
+      setAuthToken(token);
+      setActiveSection(getFirstAllowedSection(user));
+    },
+    [],
+  );
 
   const handleLogout = useCallback(() => {
     const token = authTokenRef.current;
     if (token) {
       fetch('/api/auth/logout', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
     }
-    // Clear auth session & open drawers, NEVER clear localStorage CRM data
+    // Clear auth session & open drawers, NEVER clear workspace localStorage CRM data
     setCurrentUser(null);
     setAuthToken(null);
     setSelectedLeadId(null);
@@ -269,6 +400,11 @@ export default function App() {
     setIsProspectModalOpen(false);
     setMobileMenuOpen(false);
     setToastMessage(null);
+    setSyncWarning(null);
+    setInitialHasProfiles(null);
+    const neutral = createInitialPersistedState([], [], 0);
+    stateRef.current = neutral;
+    setCrmState(neutral);
     setLogoutNotice('Sessão encerrada com segurança. Informe seu usuário e senha para entrar novamente.');
   }, []);
 
@@ -652,12 +788,23 @@ export default function App() {
     },
   };
 
+  if (authBooting) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-slate-50 text-slate-600">
+        <Loader2 className="h-6 w-6 animate-spin text-slate-900" />
+        <p className="text-xs font-medium">Verificando sessão...</p>
+      </div>
+    );
+  }
+
   // HARD AUTH LOCKOUT: While logged out, render ONLY the login screen with zero CRM access
   if (!currentUser || !authToken) {
     return (
       <LoginGateScreen
         onAuthenticated={handleAuthenticated}
         logoutNotice={logoutNotice}
+        initialHasProfiles={initialHasProfiles}
+        initialStorageMode={storageMode}
       />
     );
   }
@@ -710,6 +857,45 @@ export default function App() {
         </div>
       )}
 
+      {/* Ephemeral serverless storage warning when no persistent DB/KV is connected yet */}
+      {storageMode === 'ephemeral' && !ephemeralBannerDismissed && (
+        <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+              <span>
+                <strong>Modo temporário (sem banco conectado):</strong> seu progresso fica salvo neste navegador, mas não sincroniza entre dispositivos até conectarmos o banco de dados.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {perms.relatorios && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSection('relatorios')}
+                  className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                >
+                  Fazer Backup JSON
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setEphemeralBannerDismissed(true)}
+                className="rounded p-1 text-amber-700 hover:bg-amber-100"
+                aria-label="Dispensar aviso"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {syncWarning && (
+        <div className="border-b border-red-200 bg-red-50 px-4 py-2 text-center text-xs font-medium text-red-900">
+          {syncWarning}
+        </div>
+      )}
+
       <div className="flex min-h-screen">
         {/* Desktop Sidebar */}
         <aside className="hidden w-[256px] shrink-0 flex-col border-r border-slate-200 bg-white lg:sticky lg:top-0 lg:flex lg:h-screen">
@@ -717,6 +903,12 @@ export default function App() {
             <span className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
               LeadRadar GMN
             </span>
+            {currentUser.workspaceName && (
+              <p className="mt-1 flex items-center gap-1.5 truncate text-[11px] font-medium text-slate-500">
+                <Building2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                <span className="truncate">{currentUser.workspaceName}</span>
+              </p>
+            )}
           </div>
 
           <nav aria-label="Navegação principal" className="flex-1 space-y-1 overflow-y-auto p-3">
@@ -1260,6 +1452,8 @@ export default function App() {
               <ProfileAuthView
                 currentUser={currentUser}
                 authToken={authToken}
+                storageMode={storageMode}
+                isPersistent={isPersistentStorage}
                 onLogout={handleLogout}
               />
             )}

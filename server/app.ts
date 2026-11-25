@@ -10,6 +10,7 @@ import type {
   SocialLinks,
   UserPermissions,
   UserProfilePublic,
+  WorkspaceSummary,
 } from '../src/types/lead.js';
 import {
   analyzePlaceForLead,
@@ -21,6 +22,7 @@ import {
 import { INITIAL_LEADS, INITIAL_LISTS } from '../src/data/presetLists.js';
 import {
   CRM_STATE_VERSION,
+  DEFAULT_WORKSPACE_ID,
   deleteListFromState,
   normalizePersistedState,
   type CrmPersistedState,
@@ -33,9 +35,11 @@ import {
   validateUsername,
 } from '../src/utils/authUtils.js';
 import {
+  createSeedState,
   createStorage,
   type LeadRadarStorage,
   type StoredUser,
+  type WorkspaceRecord,
 } from './storage.js';
 
 export interface CreateApiAppOptions {
@@ -44,7 +48,9 @@ export interface CreateApiAppOptions {
   geminiModel?: string;
 }
 
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const SESSION_COOKIE_NAME = 'leadradar_session';
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 
 interface SessionPayload {
   uid: string;
@@ -52,6 +58,9 @@ interface SessionPayload {
   username: string;
   role?: string;
   permissions?: UserPermissions;
+  workspaceId?: string;
+  workspaceName?: string;
+  isPlatformOwner?: boolean;
   createdAt?: string;
   exp: number;
   nonce: string;
@@ -85,7 +94,58 @@ function resolveSessionSecret(explicit?: string): string {
   return crypto.randomBytes(32).toString('hex');
 }
 
-function toPublicUser(u: StoredUser): UserProfilePublic {
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(rawVal);
+    } catch {
+      cookies[key] = rawVal;
+    }
+  }
+  return cookies;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return Boolean(process.env.VERCEL || req.secure || forwardedProto === 'https');
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isHttpsRequest(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function toPublicUser(u: StoredUser, workspaceName?: string): UserProfilePublic {
   return {
     id: u.id,
     name: u.name,
@@ -93,6 +153,9 @@ function toPublicUser(u: StoredUser): UserProfilePublic {
     role: u.role,
     permissions: normalizePermissions(u.permissions, u.role),
     createdAt: u.createdAt,
+    workspaceId: u.workspaceId || DEFAULT_WORKSPACE_ID,
+    workspaceName: workspaceName || 'Conta Principal',
+    isPlatformOwner: Boolean(u.isPlatformOwner),
   };
 }
 
@@ -197,6 +260,29 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
   // 30-minute in-memory cache for guided FAQ research to conserve tokens
   const researchCache = new Map<string, { expiresAt: number; candidates: ArgumentCandidate[] }>();
 
+  async function ensureDefaultWorkspace(preferredName?: string): Promise<WorkspaceRecord[]> {
+    const workspaces = await storage.readWorkspaces();
+    if (workspaces.some((w) => w.id === DEFAULT_WORKSPACE_ID)) {
+      return workspaces;
+    }
+    const defaultWs: WorkspaceRecord = {
+      id: DEFAULT_WORKSPACE_ID,
+      name: (preferredName || 'Conta Principal').trim() || 'Conta Principal',
+      createdAt: new Date().toISOString(),
+      isPlatformDefault: true,
+    };
+    const next = [defaultWs, ...workspaces];
+    await storage.writeWorkspaces(next);
+    return next;
+  }
+
+  async function resolveWorkspaceName(workspaceId: string): Promise<string> {
+    const workspaces = await storage.readWorkspaces();
+    const found = workspaces.find((w) => w.id === workspaceId);
+    if (found) return found.name;
+    return workspaceId === DEFAULT_WORKSPACE_ID ? 'Conta Principal' : workspaceId;
+  }
+
   async function readUsersWithBootstrap(): Promise<StoredUser[]> {
     const users = await storage.readUsers();
     const envUsername = normalizeUsername(process.env.ADMIN_USERNAME || '');
@@ -208,6 +294,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       validateUsername(envUsername).valid &&
       !users.some((u) => u.username === envUsername)
     ) {
+      await ensureDefaultWorkspace();
       const deterministicSalt = crypto
         .createHash('sha256')
         .update(`leadradar-admin-salt:${envUsername}:${sessionSecret}`)
@@ -226,6 +313,8 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         username: envUsername,
         role: 'Administrador',
         permissions: normalizePermissions(undefined, 'Administrador'),
+        workspaceId: DEFAULT_WORKSPACE_ID,
+        isPlatformOwner: true,
         salt,
         passwordHash,
         createdAt: new Date().toISOString(),
@@ -239,14 +328,17 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     return users;
   }
 
-  function signSessionToken(user: StoredUser): string {
-    const publicUser = toPublicUser(user);
+  function signSessionToken(user: StoredUser, workspaceName?: string): string {
+    const publicUser = toPublicUser(user, workspaceName);
     const payloadObj: SessionPayload = {
       uid: publicUser.id,
       name: publicUser.name,
       username: publicUser.username,
       role: publicUser.role,
       permissions: publicUser.permissions,
+      workspaceId: publicUser.workspaceId,
+      workspaceName: publicUser.workspaceName,
+      isPlatformOwner: publicUser.isPlatformOwner,
       createdAt: publicUser.createdAt,
       exp: Date.now() + SESSION_TTL_MS,
       nonce: crypto.randomBytes(8).toString('hex'),
@@ -257,7 +349,9 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     return `${payload}.${sig}`;
   }
 
-  async function verifySessionToken(token: string | undefined): Promise<StoredUser | null> {
+  async function verifySessionToken(
+    token: string | undefined,
+  ): Promise<{ user: StoredUser; workspaceName: string } | null> {
     if (!token || revokedTokens.has(token)) return null;
     const parts = token.split('.');
     if (parts.length !== 2) return null;
@@ -282,22 +376,30 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       const users = await readUsersWithBootstrap();
       const found = users.find((u) => u.id === parsed.uid);
       if (found) {
-        return found;
+        const wsName = await resolveWorkspaceName(found.workspaceId || DEFAULT_WORKSPACE_ID);
+        return { user: found, workspaceName: wsName };
       }
 
-      // On ephemeral serverless cold starts without KV, keep verified signed sessions alive
-      // instead of logging the user out mid-work when a fresh instance handles the request.
+      // On ephemeral serverless cold starts without a persistent DB/KV, keep verified signed sessions alive
+      // instead of logging the user out or asking to recreate the Admin account mid-work.
       if (storage.mode === 'ephemeral' && users.length === 0 && parsed.username) {
         const fallbackRole = isAdminRole(parsed.role) ? 'Administrador' : 'Vendedor';
+        const fallbackWsId = parsed.workspaceId || DEFAULT_WORKSPACE_ID;
+        const fallbackWsName = parsed.workspaceName || 'Conta Principal';
         return {
-          id: parsed.uid,
-          name: parsed.name || parsed.username,
-          username: parsed.username,
-          role: fallbackRole,
-          permissions: normalizePermissions(parsed.permissions, fallbackRole),
-          salt: '',
-          passwordHash: '',
-          createdAt: parsed.createdAt || new Date().toISOString(),
+          user: {
+            id: parsed.uid,
+            name: parsed.name || parsed.username,
+            username: parsed.username,
+            role: fallbackRole,
+            permissions: normalizePermissions(parsed.permissions, fallbackRole),
+            workspaceId: fallbackWsId,
+            isPlatformOwner: Boolean(parsed.isPlatformOwner),
+            salt: '',
+            passwordHash: '',
+            createdAt: parsed.createdAt || new Date().toISOString(),
+          },
+          workspaceName: fallbackWsName,
         };
       }
 
@@ -307,19 +409,24 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     }
   }
 
-  function extractBearerToken(req: Request): string | undefined {
+  function extractSessionToken(req: Request): string | undefined {
     const auth = req.headers.authorization;
-    if (!auth || !auth.startsWith('Bearer ')) return undefined;
-    return auth.slice(7).trim();
+    if (auth && auth.startsWith('Bearer ')) {
+      const bearer = auth.slice(7).trim();
+      if (bearer) return bearer;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[SESSION_COOKIE_NAME];
+    return cookieToken ? cookieToken.trim() : undefined;
   }
 
   async function requireAuth(req: Request, res: Response): Promise<StoredUser | null> {
-    const current = await verifySessionToken(extractBearerToken(req));
-    if (!current) {
+    const verified = await verifySessionToken(extractSessionToken(req));
+    if (!verified) {
       res.status(401).json({ error: 'Sessão não autenticada. Faça login para continuar.' });
       return null;
     }
-    return current;
+    return verified.user;
   }
 
   async function requirePermission(
@@ -373,23 +480,27 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         hasGeminiKey: Boolean((process.env.GEMINI_API_KEY || '').trim()),
         storageMode: storage.mode,
         isPersistent: storage.isPersistent,
+        workspaceId: current.workspaceId || DEFAULT_WORKSPACE_ID,
       });
     }),
   );
 
   // =========================================================================
-  // AUTH & PROFILES (scrypt password hashing + HMAC-SHA256 Bearer sessions)
+  // AUTH, SESSIONS (HttpOnly Cookie + Bearer) & WORKSPACE PROFILES
   // =========================================================================
   app.get(
     '/api/auth/status',
     asyncHandler(async (req, res) => {
       const users = await readUsersWithBootstrap();
-      const token = extractBearerToken(req);
-      const current = await verifySessionToken(token);
+      const token = extractSessionToken(req);
+      const verified = await verifySessionToken(token);
+      const hasProfiles = users.length > 0 || Boolean(verified);
+
       res.json({
-        hasProfiles: users.length > 0,
-        profileCount: users.length,
-        currentUser: current ? toPublicUser(current) : null,
+        hasProfiles,
+        profileCount: Math.max(users.length, verified ? 1 : 0),
+        currentUser: verified ? toPublicUser(verified.user, verified.workspaceName) : null,
+        ...(verified && token ? { token } : {}),
         storageMode: storage.mode,
         isPersistent: storage.isPersistent,
       });
@@ -399,18 +510,20 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
   app.post(
     '/api/auth/register',
     asyncHandler(async (req, res) => {
-      const { name, username, password, role, permissions } = (req.body || {}) as {
+      const { name, username, password, role, permissions, workspaceName } = (req.body || {}) as {
         name?: string;
         username?: string;
         password?: string;
         role?: string;
         permissions?: Partial<UserPermissions>;
+        workspaceName?: string;
       };
 
       const users = await readUsersWithBootstrap();
       const isFirstRunSetup = users.length === 0;
+      let targetWorkspaceId = DEFAULT_WORKSPACE_ID;
 
-      // Once the first Admin exists, only an authenticated Administrator can create new profiles
+      // Once the first Admin exists, only an authenticated Administrator can create new profiles in their workspace
       if (!isFirstRunSetup) {
         const actor = await requireAuth(req, res);
         if (!actor) return;
@@ -420,6 +533,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
           });
           return;
         }
+        targetWorkspaceId = actor.workspaceId || DEFAULT_WORKSPACE_ID;
       }
 
       const cleanName = (name || '').trim();
@@ -446,6 +560,10 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         return;
       }
 
+      if (isFirstRunSetup) {
+        await ensureDefaultWorkspace(workspaceName || 'Conta Principal');
+      }
+
       const resolvedRole = isFirstRunSetup
         ? 'Administrador'
         : isAdminRole(role)
@@ -459,6 +577,8 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         username: cleanUsername,
         role: resolvedRole,
         permissions: normalizePermissions(permissions, resolvedRole),
+        workspaceId: targetWorkspaceId,
+        isPlatformOwner: isFirstRunSetup,
         salt,
         passwordHash,
         createdAt: new Date().toISOString(),
@@ -467,11 +587,16 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       const updatedUsers = [...users, newUser];
       await storage.writeUsers(updatedUsers);
 
-      const token = isFirstRunSetup ? signSessionToken(newUser) : undefined;
+      const resolvedWsName = await resolveWorkspaceName(targetWorkspaceId);
+      const token = isFirstRunSetup ? signSessionToken(newUser, resolvedWsName) : undefined;
+      if (token) {
+        setSessionCookie(req, res, token);
+      }
+
       res.status(201).json({
         ...(token ? { token } : {}),
-        user: toPublicUser(newUser),
-        profileCount: updatedUsers.length,
+        user: toPublicUser(newUser, resolvedWsName),
+        profileCount: updatedUsers.filter((u) => u.workspaceId === targetWorkspaceId).length,
       });
     }),
   );
@@ -493,19 +618,23 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         return;
       }
 
-      const token = signSessionToken(user);
+      const wsName = await resolveWorkspaceName(user.workspaceId || DEFAULT_WORKSPACE_ID);
+      const token = signSessionToken(user, wsName);
+      setSessionCookie(req, res, token);
+
       res.json({
         token,
-        user: toPublicUser(user),
+        user: toPublicUser(user, wsName),
       });
     }),
   );
 
   app.post('/api/auth/logout', (req, res) => {
-    const token = extractBearerToken(req);
+    const token = extractSessionToken(req);
     if (token) {
       revokedTokens.add(token);
     }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -518,8 +647,11 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         res.status(403).json({ error: 'Apenas o Administrador pode listar todos os perfis da equipe.' });
         return;
       }
+      const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+      const wsName = await resolveWorkspaceName(wsId);
       const users = await readUsersWithBootstrap();
-      res.json({ profiles: users.map(toPublicUser) });
+      const workspaceUsers = users.filter((u) => (u.workspaceId || DEFAULT_WORKSPACE_ID) === wsId);
+      res.json({ profiles: workspaceUsers.map((u) => toPublicUser(u, wsName)) });
     }),
   );
 
@@ -546,10 +678,14 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         permissions?: Partial<UserPermissions>;
       };
 
+      const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+      const wsName = await resolveWorkspaceName(wsId);
       const users = await readUsersWithBootstrap();
-      const target = users.find((u) => u.id === profileId);
+      const target = users.find(
+        (u) => u.id === profileId && (u.workspaceId || DEFAULT_WORKSPACE_ID) === wsId,
+      );
       if (!target) {
-        res.status(404).json({ error: 'Perfil não encontrado.' });
+        res.status(404).json({ error: 'Perfil não encontrado nesta conta.' });
         return;
       }
 
@@ -562,10 +698,13 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       await storage.writeUsers(updatedUsers);
 
       const updatedTarget = updatedUsers.find((u) => u.id === profileId)!;
+      const workspaceUsers = updatedUsers.filter(
+        (u) => (u.workspaceId || DEFAULT_WORKSPACE_ID) === wsId,
+      );
       res.json({
         ok: true,
-        user: toPublicUser(updatedTarget),
-        profiles: updatedUsers.map(toPublicUser),
+        user: toPublicUser(updatedTarget, wsName),
+        profiles: workspaceUsers.map((u) => toPublicUser(u, wsName)),
       });
     }),
   );
@@ -616,22 +755,195 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         res.status(400).json({ error: 'Não é possível excluir o perfil conectado no momento.' });
         return;
       }
+      const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+      const wsName = await resolveWorkspaceName(wsId);
       const users = await readUsersWithBootstrap();
+      const target = users.find(
+        (u) => u.id === profileId && (u.workspaceId || DEFAULT_WORKSPACE_ID) === wsId,
+      );
+      if (!target) {
+        res.status(404).json({ error: 'Perfil não encontrado nesta conta.' });
+        return;
+      }
       const nextUsers = users.filter((u) => u.id !== profileId);
       await storage.writeUsers(nextUsers);
-      res.json({ ok: true, profiles: nextUsers.map(toPublicUser) });
+      const workspaceUsers = nextUsers.filter(
+        (u) => (u.workspaceId || DEFAULT_WORKSPACE_ID) === wsId,
+      );
+      res.json({ ok: true, profiles: workspaceUsers.map((u) => toPublicUser(u, wsName)) });
     }),
   );
 
   // =========================================================================
-  // CRM STATE PERSISTENCE (Authenticated)
+  // MULTI-TENANT CLIENT WORKSPACES (Platform Owner Only — SaaS Accounts)
+  // =========================================================================
+  app.get(
+    '/api/workspaces',
+    asyncHandler(async (req, res) => {
+      const current = await requireAuth(req, res);
+      if (!current) return;
+      if (!current.isPlatformOwner) {
+        res.status(403).json({
+          error: 'Apenas o Administrador principal da plataforma pode gerenciar contas de clientes.',
+        });
+        return;
+      }
+
+      const workspaces = await ensureDefaultWorkspace();
+      const users = await readUsersWithBootstrap();
+
+      const summaries: WorkspaceSummary[] = workspaces.map((ws) => {
+        const members = users.filter((u) => (u.workspaceId || DEFAULT_WORKSPACE_ID) === ws.id);
+        const primaryAdmin = members.find((u) => isAdminRole(u.role)) || members[0];
+        return {
+          ...ws,
+          userCount: members.length,
+          adminUsername: primaryAdmin?.username || null,
+        };
+      });
+
+      res.json({ workspaces: summaries });
+    }),
+  );
+
+  app.post(
+    '/api/workspaces',
+    asyncHandler(async (req, res) => {
+      const current = await requireAuth(req, res);
+      if (!current) return;
+      if (!current.isPlatformOwner) {
+        res.status(403).json({
+          error: 'Apenas o Administrador principal da plataforma pode criar contas de clientes.',
+        });
+        return;
+      }
+
+      const { workspaceName, adminName, username, password, includeSampleData = false } =
+        (req.body || {}) as {
+          workspaceName?: string;
+          adminName?: string;
+          username?: string;
+          password?: string;
+          includeSampleData?: boolean;
+        };
+
+      const cleanWsName = (workspaceName || '').trim();
+      if (cleanWsName.length < 2 || cleanWsName.length > 80) {
+        res.status(400).json({ error: 'Informe o nome da conta/empresa do cliente (2 a 80 caracteres).' });
+        return;
+      }
+
+      const cleanAdminName = (adminName || '').trim();
+      if (cleanAdminName.length < 2 || cleanAdminName.length > 80) {
+        res.status(400).json({ error: 'Informe o nome do responsável pela conta (2 a 80 caracteres).' });
+        return;
+      }
+
+      const userCheck = validateUsername(username || '');
+      if (!userCheck.valid) {
+        res.status(400).json({ error: userCheck.message });
+        return;
+      }
+
+      const passCheck = validateStrongPassword(password || '');
+      if (!passCheck.valid) {
+        res.status(400).json({ error: passCheck.message });
+        return;
+      }
+
+      const users = await readUsersWithBootstrap();
+      const cleanUsername = normalizeUsername(username || '');
+      if (users.some((u) => u.username === cleanUsername)) {
+        res.status(409).json({ error: 'Este nome de usuário já está em uso por outra conta.' });
+        return;
+      }
+
+      const workspaces = await ensureDefaultWorkspace();
+      const nowIso = new Date().toISOString();
+      const newWorkspace: WorkspaceRecord = {
+        id: `ws-${crypto.randomUUID().slice(0, 8)}`,
+        name: cleanWsName,
+        createdAt: nowIso,
+        isPlatformDefault: false,
+      };
+
+      const { salt, passwordHash } = hashPassword(password || '');
+      const clientAdmin: StoredUser = {
+        id: `usr-${crypto.randomUUID()}`,
+        name: cleanAdminName,
+        username: cleanUsername,
+        role: 'Administrador',
+        permissions: normalizePermissions(undefined, 'Administrador'),
+        workspaceId: newWorkspace.id,
+        isPlatformOwner: false,
+        salt,
+        passwordHash,
+        createdAt: nowIso,
+      };
+
+      const nextWorkspaces = [...workspaces, newWorkspace];
+      const nextUsers = [...users, clientAdmin];
+      await storage.writeWorkspaces(nextWorkspaces);
+      await storage.writeUsers(nextUsers);
+      await storage.writeState(createSeedState(Boolean(includeSampleData)), newWorkspace.id);
+
+      res.status(201).json({
+        workspace: {
+          ...newWorkspace,
+          userCount: 1,
+          adminUsername: clientAdmin.username,
+        } satisfies WorkspaceSummary,
+        adminUser: toPublicUser(clientAdmin, newWorkspace.name),
+      });
+    }),
+  );
+
+  app.delete(
+    '/api/workspaces/:workspaceId',
+    asyncHandler(async (req, res) => {
+      const current = await requireAuth(req, res);
+      if (!current) return;
+      if (!current.isPlatformOwner) {
+        res.status(403).json({
+          error: 'Apenas o Administrador principal da plataforma pode remover contas de clientes.',
+        });
+        return;
+      }
+
+      const { workspaceId } = req.params;
+      if (workspaceId === DEFAULT_WORKSPACE_ID || workspaceId === current.workspaceId) {
+        res.status(400).json({ error: 'Não é possível remover a conta principal da plataforma.' });
+        return;
+      }
+
+      const workspaces = await ensureDefaultWorkspace();
+      if (!workspaces.some((w) => w.id === workspaceId)) {
+        res.status(404).json({ error: 'Conta de cliente não encontrada.' });
+        return;
+      }
+
+      const nextWorkspaces = workspaces.filter((w) => w.id !== workspaceId);
+      const users = await readUsersWithBootstrap();
+      const nextUsers = users.filter((u) => (u.workspaceId || DEFAULT_WORKSPACE_ID) !== workspaceId);
+
+      await storage.writeWorkspaces(nextWorkspaces);
+      await storage.writeUsers(nextUsers);
+      await storage.deleteState(workspaceId);
+
+      res.json({ ok: true });
+    }),
+  );
+
+  // =========================================================================
+  // CRM STATE PERSISTENCE (Authenticated & Strictly Scoped by Workspace)
   // =========================================================================
   app.get(
     '/api/state',
     asyncHandler(async (req, res) => {
       const current = await requireAuth(req, res);
       if (!current) return;
-      const state = await storage.readState();
+      const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+      const state = await storage.readState(wsId);
       res.json(state);
     }),
   );
@@ -646,7 +958,9 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         res.status(400).json({ error: 'Payload inválido para persistência do CRM.' });
         return;
       }
-      const saved = await storage.readState();
+      const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+      const isDefault = wsId === DEFAULT_WORKSPACE_ID;
+      const saved = await storage.readState(wsId);
       const nextState: CrmPersistedState = normalizePersistedState(
         {
           lists: body.lists,
@@ -656,10 +970,10 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
             typeof body.updatedAt === 'number' && body.updatedAt > 0 ? body.updatedAt : Date.now(),
           version: CRM_STATE_VERSION,
         },
-        INITIAL_LISTS,
-        INITIAL_LEADS,
+        isDefault ? INITIAL_LISTS : [],
+        isDefault ? INITIAL_LEADS : [],
       );
-      await storage.writeState(nextState);
+      await storage.writeState(nextState, wsId);
       res.json({ ok: true, updatedAt: nextState.updatedAt });
     }),
   );
@@ -671,9 +985,10 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       if (!current) return;
       const { listId } = req.params;
       const removeContactedLeads = req.query.removeContacted === 'true';
-      const saved = await storage.readState();
+      const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+      const saved = await storage.readState(wsId);
       const result = deleteListFromState(saved, listId, { removeContactedLeads });
-      await storage.writeState(result.nextState);
+      await storage.writeState(result.nextState, wsId);
       res.json({
         ok: true,
         updatedAt: result.nextState.updatedAt,
@@ -786,7 +1101,8 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
           source: 'google_places',
         };
 
-        const state = await storage.readState();
+        const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+        const state = await storage.readState(wsId);
         const existingIds = new Set(state.leads.map((l) => l.id));
         const newUniqueLeads = analyzedLeads.filter((l) => !existingIds.has(l.id));
         const skippedCount = analyzedLeads.length - newUniqueLeads.length;
@@ -794,7 +1110,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         state.lists = [newList, ...state.lists];
         state.leads = [...newUniqueLeads, ...state.leads];
         state.updatedAt = Date.now();
-        await storage.writeState(state);
+        await storage.writeState(state, wsId);
 
         res.json({
           list: newList,
@@ -928,7 +1244,6 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       }
 
       try {
-        // Single economical call: configurable Gemini model + LOW thinking + Google Search grounding
         const searchResponse = await ai.models.generateContent({
           model: geminiModel,
           contents: `Encontre URLs oficiais (Instagram, Facebook, LinkedIn e Site oficial) de "${name}" em "${city}"${
@@ -973,7 +1288,6 @@ SITE: <url ou vazio>`,
             !lower.includes('casadosdados.') &&
             !lower.includes('reclameaqui.')
           ) {
-            // Only pick a site explicitly labeled after SITE: in model output
             const siteMatch = rawText.match(/SITE:\s*(https?:\/\/[^\s]+)/i);
             if (siteMatch) {
               const candidateSite = sanitizeHttpUrl(siteMatch[1].replace(/[.,;:!?]+$/, ''));
@@ -991,7 +1305,8 @@ SITE: <url ou vazio>`,
         const socialStatus = evaluateSocialStatus(socialLinks);
 
         if (leadId && foundCount > 0) {
-          const state = await storage.readState();
+          const wsId = current.workspaceId || DEFAULT_WORKSPACE_ID;
+          const state = await storage.readState(wsId);
           state.leads = state.leads.map((l) => {
             if (l.id !== leadId) return l;
             const mergedSocial = { ...l.socialLinks, ...socialLinks };
@@ -1014,7 +1329,7 @@ SITE: <url ou vazio>`,
             };
           });
           state.updatedAt = Date.now();
-          await storage.writeState(state);
+          await storage.writeState(state, wsId);
         }
 
         res.json({

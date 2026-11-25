@@ -189,6 +189,15 @@ export interface UserPermissions {
   gerenciarEquipe: boolean;
 }
 
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  createdAt: string;
+  isPlatformDefault?: boolean;
+  userCount?: number;
+  adminUsername?: string | null;
+}
+
 export interface UserProfilePublic {
   id: string;
   name: string;
@@ -196,6 +205,9 @@ export interface UserProfilePublic {
   role: string;
   permissions: UserPermissions;
   createdAt: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  isPlatformOwner?: boolean;
 }
 
 export interface RawGooglePlace {
