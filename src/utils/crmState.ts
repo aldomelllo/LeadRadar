@@ -6,14 +6,14 @@ import type {
   LeadList,
   ServiceDeliveryModel,
   SocialLinks,
-} from '../types/lead.ts';
+} from '../types/lead.js';
 import {
   classifyWebsite,
   evaluateSocialStatus,
   normalizeBrazilianPhoneToWhatsApp,
   recommendServices,
   sanitizeHttpUrl,
-} from './leadAudit.ts';
+} from './leadAudit.js';
 
 export interface CrmPersistedState {
   lists: LeadList[];

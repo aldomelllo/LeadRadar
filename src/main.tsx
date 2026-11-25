@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client';
-import App from './App.tsx';
+import App from './App';
 import './index.css';
 
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {

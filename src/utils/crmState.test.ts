@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { INITIAL_LEADS, INITIAL_LISTS } from '../data/presetLists.ts';
+import { INITIAL_LEADS, INITIAL_LISTS } from '../data/presetLists.js';
 import {
   applyLeadStageChange,
   createInitialPersistedState,
@@ -12,9 +12,9 @@ import {
   reconcileCrmState,
   registerLeadContact,
   updateLeadDetails,
-} from './crmState.ts';
-import { evaluateGmnFreshness, evaluateOperatingStatus, sanitizeHttpUrl } from './leadAudit.ts';
-import { validateStrongPassword, validateUsername } from './authUtils.ts';
+} from './crmState.js';
+import { evaluateGmnFreshness, evaluateOperatingStatus, sanitizeHttpUrl } from './leadAudit.js';
+import { validateStrongPassword, validateUsername } from './authUtils.js';
 
 test('reconcileCrmState keeps local progress when server cold-starts with seed data', () => {
   const seedServer = createInitialPersistedState(INITIAL_LISTS, INITIAL_LEADS, 0);

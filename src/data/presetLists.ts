@@ -1,4 +1,4 @@
-import type { Lead, LeadList } from '../types/lead.ts';
+import type { Lead, LeadList } from '../types/lead.js';
 
 export const PRESET_NICHES: ReadonlyArray<string> = [
   'Clínicas Odontológicas',

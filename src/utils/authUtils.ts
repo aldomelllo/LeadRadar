@@ -1,4 +1,4 @@
-import type { AppSectionId, UserPermissions, UserProfilePublic } from '../types/lead.ts';
+import type { AppSectionId, UserPermissions, UserProfilePublic } from '../types/lead.js';
 
 export interface PasswordCheckResult {
   valid: boolean;

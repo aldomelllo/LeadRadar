@@ -1,0 +1,319 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { createApiApp } from './app.js';
+import { createStorage } from './storage.js';
+
+async function withServer(
+  app: ReturnType<typeof createApiApp>,
+  fn: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+}
+
+test('API full lifecycle: health, auth, permissions, CRM state, and fallback suggestion', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-test-fs-'));
+  const prevGemini = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+
+  try {
+    const storage = createStorage({ dataDir: tmpDir, isVercel: false, kvUrl: '', kvToken: '' });
+    const app = createApiApp({ storage, sessionSecret: 'test-secret-key-1234567890' });
+
+    await withServer(app, async (baseUrl) => {
+      // 1. Health check & no-store header
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      assert.equal(healthRes.status, 200);
+      assert.equal(healthRes.headers.get('cache-control'), 'no-store');
+      const health = (await healthRes.json()) as { ok: boolean; storageMode: string; isPersistent: boolean };
+      assert.equal(health.ok, true);
+      assert.equal(health.storageMode, 'filesystem');
+      assert.equal(health.isPersistent, true);
+
+      // 2. Initial auth status has no profiles
+      const statusBefore = await (await fetch(`${baseUrl}/api/auth/status`)).json();
+      assert.equal(statusBefore.hasProfiles, false);
+      assert.equal(statusBefore.profileCount, 0);
+
+      // 3. First-run admin registration returns token
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Aldo Melo',
+          username: 'aldo.admin',
+          password: 'Password@123',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regData = (await regRes.json()) as { token?: string; user: { id: string; role: string } };
+      assert.ok(regData.token);
+      assert.equal(regData.user.role, 'Administrador');
+
+      const adminHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${regData.token}`,
+      };
+
+      // 4. Config endpoint never exposes GEMINI_API_KEY value
+      const cfgRes = await fetch(`${baseUrl}/api/config`, { headers: adminHeaders });
+      assert.equal(cfgRes.status, 200);
+      const cfg = (await cfgRes.json()) as Record<string, unknown>;
+      assert.equal(cfg.hasGeminiKey, false);
+      assert.equal('geminiApiKey' in cfg, false);
+
+      // 5. Create seller profile and verify restricted permissions
+      const sellerReg = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({
+          name: 'Maria Vendas',
+          username: 'maria.vendas',
+          password: 'Password@123',
+          role: 'Vendedor',
+        }),
+      });
+      assert.equal(sellerReg.status, 201);
+
+      const sellerLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'maria.vendas', password: 'Password@123' }),
+      });
+      assert.equal(sellerLogin.status, 200);
+      const sellerSession = (await sellerLogin.json()) as { token: string };
+
+      const forbiddenDelete = await fetch(`${baseUrl}/api/lists/lista-odonto-sp`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${sellerSession.token}` },
+      });
+      assert.equal(forbiddenDelete.status, 403);
+
+      // 6. CRM state GET & PUT roundtrip
+      const stateRes = await fetch(`${baseUrl}/api/state`, { headers: adminHeaders });
+      assert.equal(stateRes.status, 200);
+      const state = (await stateRes.json()) as { lists: unknown[]; leads: Array<Record<string, unknown>> };
+      assert.ok(state.lists.length > 0);
+      assert.ok(state.leads.length > 0);
+
+      const putRes = await fetch(`${baseUrl}/api/state`, {
+        method: 'PUT',
+        headers: adminHeaders,
+        body: JSON.stringify({ ...state, updatedAt: Date.now() }),
+      });
+      assert.equal(putRes.status, 200);
+
+      // 7. Fallback WhatsApp suggestion works without GEMINI_API_KEY
+      const suggestRes = await fetch(`${baseUrl}/api/leads/suggest-message`, {
+        method: 'POST',
+        headers: adminHeaders,
+        body: JSON.stringify({ lead: state.leads[0], tone: 'consultivo' }),
+      });
+      assert.equal(suggestRes.status, 200);
+      const suggestData = (await suggestRes.json()) as { message: string; aiGenerated: boolean };
+      assert.ok(suggestData.message.length > 20);
+      assert.equal(suggestData.aiGenerated, false);
+
+      // 8. Unknown API route and malformed JSON return JSON errors
+      const notFoundRes = await fetch(`${baseUrl}/api/nao-existe`);
+      assert.equal(notFoundRes.status, 404);
+      const notFoundJson = (await notFoundRes.json()) as { error: string };
+      assert.ok(notFoundJson.error);
+
+      const badJsonRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid-json',
+      });
+      assert.equal(badJsonRes.status, 400);
+      const badJson = (await badJsonRes.json()) as { error: string };
+      assert.ok(badJson.error);
+    });
+  } finally {
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Vercel ephemeral mode keeps signed sessions valid across cold starts', async () => {
+  const tmpDir1 = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-vercel-1-'));
+  const tmpDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-vercel-2-'));
+  const sharedSecret = 'vercel-shared-session-secret-999999';
+
+  try {
+    const storage1 = createStorage({ dataDir: tmpDir1, isVercel: true, kvUrl: '', kvToken: '' });
+    assert.equal(storage1.mode, 'ephemeral');
+    assert.equal(storage1.isPersistent, false);
+
+    const app1 = createApiApp({ storage: storage1, sessionSecret: sharedSecret });
+    let token = '';
+
+    await withServer(app1, async (baseUrl) => {
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Admin Vercel',
+          username: 'admin.vercel',
+          password: 'Password@123',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const body = (await regRes.json()) as { token: string };
+      token = body.token;
+    });
+
+    // Simulate a brand-new cold-start lambda instance with an empty /tmp directory
+    const storage2 = createStorage({ dataDir: tmpDir2, isVercel: true, kvUrl: '', kvToken: '' });
+    const app2 = createApiApp({ storage: storage2, sessionSecret: sharedSecret });
+
+    await withServer(app2, async (baseUrl) => {
+      const stateRes = await fetch(`${baseUrl}/api/state`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(stateRes.status, 200);
+      const state = (await stateRes.json()) as { lists: unknown[]; leads: unknown[] };
+      assert.ok(state.lists.length > 0);
+    });
+  } finally {
+    fs.rmSync(tmpDir1, { recursive: true, force: true });
+    fs.rmSync(tmpDir2, { recursive: true, force: true });
+  }
+});
+
+test('Upstash Redis / Vercel KV REST storage adapter persists users and CRM state', async () => {
+  const store = new Map<string, string>();
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    assert.equal(String(input), 'https://fake-upstash.example.com');
+    const authHeader = (init?.headers as Record<string, string>)?.Authorization;
+    assert.equal(authHeader, 'Bearer fake-kv-token');
+
+    const command = JSON.parse(String(init?.body)) as string[];
+    if (command[0] === 'GET') {
+      return new Response(JSON.stringify({ result: store.get(command[1]) ?? null }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (command[0] === 'SET') {
+      store.set(command[1], command[2]);
+      return new Response(JSON.stringify({ result: 'OK' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'Unsupported command' }), { status: 400 });
+  };
+
+  const storage = createStorage({
+    kvUrl: 'https://fake-upstash.example.com/',
+    kvToken: 'fake-kv-token',
+    keyPrefix: 'leadradar_test',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(storage.mode, 'kv');
+  assert.equal(storage.isPersistent, true);
+
+  const app = createApiApp({ storage, sessionSecret: 'kv-test-secret' });
+  await withServer(app, async (baseUrl) => {
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'KV Admin',
+        username: 'kv.admin',
+        password: 'Password@123',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    assert.ok(store.has('leadradar_test:users'));
+
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'kv.admin', password: 'Password@123' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const { token } = (await loginRes.json()) as { token: string };
+
+    const stateRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const state = await stateRes.json();
+    const putRes = await fetch(`${baseUrl}/api/state`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ...state, updatedAt: 1_750_000_000_000 }),
+    });
+    assert.equal(putRes.status, 200);
+    assert.ok(store.has('leadradar_test:crm_state'));
+  });
+});
+
+test('ADMIN_USERNAME and ADMIN_PASSWORD env vars bootstrap an Admin account on cold start', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-bootstrap-'));
+  const prevUser = process.env.ADMIN_USERNAME;
+  const prevPass = process.env.ADMIN_PASSWORD;
+  const prevName = process.env.ADMIN_NAME;
+
+  process.env.ADMIN_USERNAME = 'bootstrap.admin';
+  process.env.ADMIN_PASSWORD = 'Password@123';
+  process.env.ADMIN_NAME = 'Admin Bootstrap';
+
+  try {
+    const storage = createStorage({ dataDir: tmpDir, isVercel: true, kvUrl: '', kvToken: '' });
+    const app = createApiApp({ storage, sessionSecret: 'bootstrap-secret-123' });
+
+    await withServer(app, async (baseUrl) => {
+      const status = (await (await fetch(`${baseUrl}/api/auth/status`)).json()) as {
+        hasProfiles: boolean;
+        profileCount: number;
+      };
+      assert.equal(status.hasProfiles, true);
+      assert.equal(status.profileCount, 1);
+
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'bootstrap.admin', password: 'Password@123' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginData = (await loginRes.json()) as { token: string; user: { role: string; name: string } };
+      assert.ok(loginData.token);
+      assert.equal(loginData.user.role, 'Administrador');
+      assert.equal(loginData.user.name, 'Admin Bootstrap');
+    });
+  } finally {
+    if (prevUser === undefined) delete process.env.ADMIN_USERNAME;
+    else process.env.ADMIN_USERNAME = prevUser;
+    if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = prevPass;
+    if (prevName === undefined) delete process.env.ADMIN_NAME;
+    else process.env.ADMIN_NAME = prevName;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Vercel serverless entry point (api/index.ts) exports a valid Express request handler', async () => {
+  const mod = await import('../api/index.js');
+  assert.equal(typeof mod.default, 'function');
+});

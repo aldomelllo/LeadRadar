@@ -11,7 +11,7 @@ import type {
   SocialLinks,
   SocialStatus,
   WebsiteStatus,
-} from '../types/lead.ts';
+} from '../types/lead.js';
 
 export const FUNNEL_STAGES: ReadonlyArray<{
   id: FunnelStage;
