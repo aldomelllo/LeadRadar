@@ -204,6 +204,12 @@ test('Upstash Redis / Vercel KV REST storage adapter persists users and CRM stat
     assert.equal(authHeader, 'Bearer fake-kv-token');
 
     const command = JSON.parse(String(init?.body)) as string[];
+    if (command[0] === 'PING') {
+      return new Response(JSON.stringify({ result: 'PONG' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
     if (command[0] === 'GET') {
       return new Response(JSON.stringify({ result: store.get(command[1]) ?? null }), {
         status: 200,
@@ -213,6 +219,13 @@ test('Upstash Redis / Vercel KV REST storage adapter persists users and CRM stat
     if (command[0] === 'SET') {
       store.set(command[1], command[2]);
       return new Response(JSON.stringify({ result: 'OK' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (command[0] === 'DEL') {
+      store.delete(command[1]);
+      return new Response(JSON.stringify({ result: 1 }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -232,6 +245,19 @@ test('Upstash Redis / Vercel KV REST storage adapter persists users and CRM stat
 
   const app = createApiApp({ storage, sessionSecret: 'kv-test-secret' });
   await withServer(app, async (baseUrl) => {
+    const pingRes = await fetch(`${baseUrl}/api/health?ping=1`);
+    assert.equal(pingRes.status, 200);
+    const pingJson = (await pingRes.json()) as {
+      ok: boolean;
+      storageMode: string;
+      dbConnected: boolean;
+      keyPrefix: string;
+    };
+    assert.equal(pingJson.ok, true);
+    assert.equal(pingJson.storageMode, 'kv');
+    assert.equal(pingJson.dbConnected, true);
+    assert.equal(pingJson.keyPrefix, 'leadradar_test');
+
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -267,6 +293,18 @@ test('Upstash Redis / Vercel KV REST storage adapter persists users and CRM stat
     assert.equal(putRes.status, 200);
     assert.ok(store.has('leadradar_test:crm_state'));
   });
+
+  // Verify auto-detection of custom Vercel Marketplace Upstash prefixes
+  process.env.LEADRADAR_KV_REST_API_URL = 'https://prefixed-upstash.example.com';
+  process.env.LEADRADAR_KV_REST_API_TOKEN = 'prefixed-token';
+  try {
+    const prefixedStorage = createStorage({ fetchImpl: mockFetch });
+    assert.equal(prefixedStorage.mode, 'kv');
+    assert.equal(prefixedStorage.isPersistent, true);
+  } finally {
+    delete process.env.LEADRADAR_KV_REST_API_URL;
+    delete process.env.LEADRADAR_KV_REST_API_TOKEN;
+  }
 });
 
 test('ADMIN_USERNAME and ADMIN_PASSWORD env vars bootstrap an Admin account on cold start', async () => {

@@ -351,6 +351,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
 
   async function verifySessionToken(
     token: string | undefined,
+    preloadedUsers?: StoredUser[],
   ): Promise<{ user: StoredUser; workspaceName: string } | null> {
     if (!token || revokedTokens.has(token)) return null;
     const parts = token.split('.');
@@ -373,7 +374,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       ) as Partial<SessionPayload>;
       if (!parsed.uid || !parsed.exp || Date.now() > parsed.exp) return null;
 
-      const users = await readUsersWithBootstrap();
+      const users = preloadedUsers ?? (await readUsersWithBootstrap());
       const found = users.find((u) => u.id === parsed.uid);
       if (found) {
         const wsName = await resolveWorkspaceName(found.workspaceId || DEFAULT_WORKSPACE_ID);
@@ -457,15 +458,26 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     next();
   });
 
-  // Public health check for Vercel monitoring & smoke tests
-  app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
-      storageMode: storage.mode,
-      isPersistent: storage.isPersistent,
-      runtime: process.env.VERCEL ? 'vercel' : 'node',
-    });
-  });
+  // Public health check for Vercel monitoring & live Upstash connectivity test (?ping=1)
+  app.get(
+    '/api/health',
+    asyncHandler(async (req, res) => {
+      const shouldPing = req.query.ping === '1' || req.query.ping === 'true';
+      const pingResult = shouldPing ? await storage.ping() : null;
+      const ok = pingResult ? pingResult.ok : true;
+
+      res.status(ok ? 200 : 503).json({
+        ok,
+        storageMode: storage.mode,
+        isPersistent: storage.isPersistent,
+        ...(storage.keyPrefix ? { keyPrefix: storage.keyPrefix } : {}),
+        ...(pingResult
+          ? { dbConnected: pingResult.ok, ...(pingResult.error ? { dbError: pingResult.error } : {}) }
+          : {}),
+        runtime: process.env.VERCEL ? 'vercel' : 'node',
+      });
+    }),
+  );
 
   // Runtime config endpoint (requires authentication; never exposes Gemini key)
   app.get(
@@ -493,7 +505,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
     asyncHandler(async (req, res) => {
       const users = await readUsersWithBootstrap();
       const token = extractSessionToken(req);
-      const verified = await verifySessionToken(token);
+      const verified = await verifySessionToken(token, users);
       const hasProfiles = users.length > 0 || Boolean(verified);
 
       res.json({

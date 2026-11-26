@@ -45,6 +45,8 @@ export interface StorageOptions {
 export interface LeadRadarStorage {
   readonly mode: StorageMode;
   readonly isPersistent: boolean;
+  readonly keyPrefix?: string;
+  ping(): Promise<{ ok: boolean; error?: string }>;
   readWorkspaces(): Promise<WorkspaceRecord[]>;
   writeWorkspaces(workspaces: WorkspaceRecord[]): Promise<void>;
   readState(workspaceId?: string): Promise<CrmPersistedState>;
@@ -130,27 +132,49 @@ function normalizeWorkspaces(raw: unknown): WorkspaceRecord[] {
 }
 
 function resolveKvCredentials(options: StorageOptions): { url: string; token: string } | null {
-  const rawUrl = (
-    options.kvUrl ??
-    process.env.KV_REST_API_URL ??
-    process.env.UPSTASH_REDIS_REST_URL ??
-    ''
-  ).trim();
-  const rawToken = (
-    options.kvToken ??
-    process.env.KV_REST_API_TOKEN ??
-    process.env.UPSTASH_REDIS_REST_TOKEN ??
-    ''
-  ).trim();
-
-  if (!rawUrl || !rawToken) {
-    return null;
+  if (options.kvUrl !== undefined || options.kvToken !== undefined) {
+    const rawUrl = (options.kvUrl ?? '').trim();
+    const rawToken = (options.kvToken ?? '').trim();
+    if (!rawUrl || !rawToken) return null;
+    return { url: rawUrl.replace(/\/+$/, ''), token: rawToken };
   }
 
-  return {
-    url: rawUrl.replace(/\/+$/, ''),
-    token: rawToken,
-  };
+  // 1. Standard Vercel KV & Upstash Redis env var names
+  const directPairs: Array<[string | undefined, string | undefined]> = [
+    [process.env.UPSTASH_REDIS_REST_URL, process.env.UPSTASH_REDIS_REST_TOKEN],
+    [process.env.KV_REST_API_URL, process.env.KV_REST_API_TOKEN],
+  ];
+
+  for (const [u, t] of directPairs) {
+    const rawUrl = (u || '').trim();
+    const rawToken = (t || '').trim();
+    if (rawUrl && rawToken) {
+      return { url: rawUrl.replace(/\/+$/, ''), token: rawToken };
+    }
+  }
+
+  // 2. Support custom prefixes configured in Vercel Marketplace (e.g. LEADRADAR_KV_REST_API_URL)
+  const envKeys = Object.keys(process.env);
+  for (const key of envKeys) {
+    if (key.endsWith('_UPSTASH_REDIS_REST_URL')) {
+      const tokenKey = `${key.slice(0, -'_URL'.length)}_TOKEN`;
+      const rawUrl = (process.env[key] || '').trim();
+      const rawToken = (process.env[tokenKey] || '').trim();
+      if (rawUrl && rawToken) {
+        return { url: rawUrl.replace(/\/+$/, ''), token: rawToken };
+      }
+    }
+    if (key.endsWith('_KV_REST_API_URL')) {
+      const tokenKey = `${key.slice(0, -'_URL'.length)}_TOKEN`;
+      const rawUrl = (process.env[key] || '').trim();
+      const rawToken = (process.env[tokenKey] || '').trim();
+      if (rawUrl && rawToken) {
+        return { url: rawUrl.replace(/\/+$/, ''), token: rawToken };
+      }
+    }
+  }
+
+  return null;
 }
 
 function createKvStorage(
@@ -193,6 +217,19 @@ function createKvStorage(
   return {
     mode: 'kv',
     isPersistent: true,
+    keyPrefix,
+
+    async ping(): Promise<{ ok: boolean; error?: string }> {
+      try {
+        const res = await kvCommand(['PING']);
+        return { ok: String(res).toUpperCase() === 'PONG' };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Falha ao conectar no Upstash Redis.',
+        };
+      }
+    },
 
     async readWorkspaces(): Promise<WorkspaceRecord[]> {
       const raw = await kvCommand(['GET', workspacesKey]);
@@ -282,6 +319,10 @@ function createFileStorage(dataDir: string, mode: 'filesystem' | 'ephemeral'): L
   return {
     mode,
     isPersistent: mode === 'filesystem',
+
+    async ping(): Promise<{ ok: boolean; error?: string }> {
+      return { ok: ensureDir() };
+    },
 
     async readWorkspaces(): Promise<WorkspaceRecord[]> {
       if (ensureDir() && fs.existsSync(workspacesFile)) {
