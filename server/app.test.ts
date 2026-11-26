@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createApiApp } from './app.js';
-import { createStorage } from './storage.js';
+import { createStorage, type PgPoolLike } from './storage.js';
 
 async function withServer(
   app: ReturnType<typeof createApiApp>,
@@ -518,6 +518,163 @@ test('Multi-tenant client workspaces completely isolate leads, lists, and team u
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('PostgreSQL (Neon / Supabase) storage adapter auto-creates schema and persists multi-tenant data', async () => {
+  const tablesCreated = new Set<string>();
+  const workspacesTable = new Map<string, Record<string, unknown>>();
+  const usersTable = new Map<string, Record<string, unknown>>();
+  const statesTable = new Map<string, Record<string, unknown>>();
+
+  const runQuery = async (
+    text: string,
+    params: unknown[] = [],
+  ): Promise<{ rows: Record<string, unknown>[] }> => {
+    const sql = text.trim();
+    if (/^CREATE TABLE IF NOT EXISTS\s+(\w+)/i.test(sql)) {
+      const m = sql.match(/^CREATE TABLE IF NOT EXISTS\s+(\w+)/i);
+      if (m) tablesCreated.add(m[1]);
+      return { rows: [] };
+    }
+    if (/^SELECT 1/i.test(sql)) {
+      return { rows: [{ ok: 1 }] };
+    }
+    if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql)) {
+      return { rows: [] };
+    }
+    if (/^SELECT .* FROM leadradar_workspaces/is.test(sql)) {
+      return { rows: Array.from(workspacesTable.values()) };
+    }
+    if (/^INSERT INTO leadradar_workspaces/i.test(sql)) {
+      const [id, name, isDefault, createdAt] = params;
+      workspacesTable.set(String(id), {
+        id,
+        name,
+        is_platform_default: Boolean(isDefault),
+        created_at: createdAt,
+      });
+      return { rows: [] };
+    }
+    if (/^DELETE FROM leadradar_workspaces WHERE NOT/i.test(sql)) {
+      const keep = new Set(params[0] as string[]);
+      for (const k of Array.from(workspacesTable.keys())) {
+        if (!keep.has(k)) workspacesTable.delete(k);
+      }
+      return { rows: [] };
+    }
+    if (/^SELECT .* FROM leadradar_users/is.test(sql)) {
+      return { rows: Array.from(usersTable.values()) };
+    }
+    if (/^INSERT INTO leadradar_users/i.test(sql)) {
+      const [id, wsId, name, username, role, permsJson, isOwner, salt, hash, createdAt] = params;
+      usersTable.set(String(id), {
+        id,
+        workspace_id: wsId,
+        name,
+        username,
+        role,
+        permissions: JSON.parse(String(permsJson)),
+        is_platform_owner: Boolean(isOwner),
+        salt,
+        password_hash: hash,
+        created_at: createdAt,
+      });
+      return { rows: [] };
+    }
+    if (/^DELETE FROM leadradar_users WHERE NOT/i.test(sql)) {
+      const keep = new Set(params[0] as string[]);
+      for (const k of Array.from(usersTable.keys())) {
+        if (!keep.has(k)) usersTable.delete(k);
+      }
+      return { rows: [] };
+    }
+    if (/^SELECT .* FROM leadradar_crm_states/i.test(sql)) {
+      const row = statesTable.get(String(params[0]));
+      return { rows: row ? [row] : [] };
+    }
+    if (/^INSERT INTO leadradar_crm_states/i.test(sql)) {
+      const [wsId, listsJson, leadsJson, argsJson, updatedAt, version] = params;
+      statesTable.set(String(wsId), {
+        workspace_id: wsId,
+        lists: JSON.parse(String(listsJson)),
+        leads: JSON.parse(String(leadsJson)),
+        arguments_db: JSON.parse(String(argsJson)),
+        updated_at: String(updatedAt),
+        version,
+      });
+      return { rows: [] };
+    }
+    if (/^DELETE FROM leadradar_crm_states/i.test(sql)) {
+      statesTable.delete(String(params[0]));
+      return { rows: [] };
+    }
+    throw new Error(`Unexpected SQL in test mock: ${sql}`);
+  };
+
+  const mockPool: PgPoolLike = {
+    query: runQuery,
+    connect: async () => ({
+      query: runQuery,
+      release: () => {},
+    }),
+  };
+
+  const storage = createStorage({ pgPool: mockPool });
+  assert.equal(storage.mode, 'postgres');
+  assert.equal(storage.isPersistent, true);
+
+  const app = createApiApp({ storage, sessionSecret: 'pg-test-secret-999' });
+  await withServer(app, async (baseUrl) => {
+    const health = (await (await fetch(`${baseUrl}/api/health?ping=1`)).json()) as {
+      ok: boolean;
+      storageMode: string;
+      isPersistent: boolean;
+      dbConnected: boolean;
+    };
+    assert.equal(health.ok, true);
+    assert.equal(health.storageMode, 'postgres');
+    assert.equal(health.isPersistent, true);
+    assert.equal(health.dbConnected, true);
+    assert.ok(tablesCreated.has('leadradar_workspaces'));
+    assert.ok(tablesCreated.has('leadradar_users'));
+    assert.ok(tablesCreated.has('leadradar_crm_states'));
+
+    const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspaceName: 'Conta Neon Principal',
+        name: 'Aldo Neon',
+        username: 'aldo.neon',
+        password: 'Password@123',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const { token } = (await regRes.json()) as { token: string };
+    assert.equal(usersTable.size, 1);
+    assert.equal(workspacesTable.size, 1);
+
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+
+    const wsRes = await fetch(`${baseUrl}/api/workspaces`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        workspaceName: 'Cliente Neon SaaS',
+        adminName: 'Carlos Cliente',
+        username: 'carlos.neon',
+        password: 'Password@123',
+        includeSampleData: false,
+      }),
+    });
+    assert.equal(wsRes.status, 201);
+    assert.equal(workspacesTable.size, 2);
+    assert.equal(usersTable.size, 2);
+    assert.equal(statesTable.size, 1);
+  });
 });
 
 test('Vercel serverless entry point (api/index.ts) exports a valid Express request handler', async () => {

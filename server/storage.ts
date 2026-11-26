@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import pg from 'pg';
 import type { UserPermissions } from '../src/types/lead.js';
 import { INITIAL_LEADS, INITIAL_LISTS } from '../src/data/presetLists.js';
 import {
@@ -11,7 +12,9 @@ import {
   type CrmPersistedState,
 } from '../src/utils/crmState.js';
 
-export type StorageMode = 'kv' | 'ephemeral' | 'filesystem';
+const { Pool } = pg;
+
+export type StorageMode = 'postgres' | 'kv' | 'ephemeral' | 'filesystem';
 
 export interface WorkspaceRecord {
   id: string;
@@ -33,8 +36,18 @@ export interface StoredUser {
   createdAt: string;
 }
 
+export interface PgQueryable {
+  query(text: string, params?: unknown[]): Promise<{ rows: Record<string, unknown>[] }>;
+}
+
+export interface PgPoolLike extends PgQueryable {
+  connect(): Promise<PgQueryable & { release(): void }>;
+}
+
 export interface StorageOptions {
   dataDir?: string;
+  databaseUrl?: string;
+  pgPool?: PgPoolLike;
   kvUrl?: string;
   kvToken?: string;
   keyPrefix?: string;
@@ -129,6 +142,328 @@ function normalizeWorkspaces(raw: unknown): WorkspaceRecord[] {
       createdAt: String(w.createdAt || new Date().toISOString()),
       isPlatformDefault: Boolean(w.isPlatformDefault || w.id === DEFAULT_WORKSPACE_ID),
     }));
+}
+
+function resolvePostgresUrl(options: StorageOptions): string | null {
+  if (options.databaseUrl !== undefined) {
+    const clean = options.databaseUrl.trim();
+    return clean || null;
+  }
+
+  // 1. Standard Neon, Vercel Postgres, Supabase & Prisma Postgres env var names (pooled first)
+  const directCandidates = [
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.NEON_DATABASE_URL,
+    process.env.DATABASE_URL_UNPOOLED,
+    process.env.POSTGRES_URL_NON_POOLING,
+  ];
+  for (const candidate of directCandidates) {
+    const clean = (candidate || '').trim();
+    if (clean && /^postgres(ql)?:\/\//i.test(clean)) {
+      return clean;
+    }
+  }
+
+  // 2. Support custom Vercel Marketplace prefixes (e.g. LEADRADAR_DATABASE_URL / *_POSTGRES_URL)
+  const envKeys = Object.keys(process.env);
+  const prefixedKeys = envKeys
+    .filter(
+      (k) =>
+        (k.endsWith('_DATABASE_URL') || k.endsWith('_POSTGRES_URL')) &&
+        !k.endsWith('_NO_SSL'),
+    )
+    // Prefer pooled URLs over UNPOOLED/NON_POOLING
+    .sort((a, b) => {
+      const aUnpooled = a.includes('UNPOOLED') || a.includes('NON_POOLING') ? 1 : 0;
+      const bUnpooled = b.includes('UNPOOLED') || b.includes('NON_POOLING') ? 1 : 0;
+      return aUnpooled - bUnpooled;
+    });
+
+  for (const key of prefixedKeys) {
+    const clean = (process.env[key] || '').trim();
+    if (clean && /^postgres(ql)?:\/\//i.test(clean)) {
+      return clean;
+    }
+  }
+
+  return null;
+}
+
+function isLocalPostgresUrl(connectionString: string): boolean {
+  try {
+    const parsed = new URL(connectionString);
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function createPostgresStorage(connectionString: string, injectedPool?: PgPoolLike): LeadRadarStorage {
+  const isLocal = isLocalPostgresUrl(connectionString);
+  const disableSsl = /[?&]sslmode=disable\b/i.test(connectionString);
+
+  const pool: PgPoolLike =
+    injectedPool ??
+    new Pool({
+      connectionString,
+      max: 3,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 10_000,
+      ...(isLocal || disableSsl ? {} : { ssl: { rejectUnauthorized: false } }),
+    });
+
+  let schemaPromise: Promise<void> | null = null;
+
+  async function ensureSchema(): Promise<void> {
+    if (!schemaPromise) {
+      schemaPromise = (async () => {
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS leadradar_workspaces (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            is_platform_default BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+        `);
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS leadradar_users (
+            id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            username TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL,
+            permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+            is_platform_owner BOOLEAN NOT NULL DEFAULT FALSE,
+            salt TEXT NOT NULL,
+            password_hash TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+        `);
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS leadradar_crm_states (
+            workspace_id TEXT PRIMARY KEY,
+            lists JSONB NOT NULL DEFAULT '[]'::jsonb,
+            leads JSONB NOT NULL DEFAULT '[]'::jsonb,
+            arguments_db JSONB NOT NULL DEFAULT '[]'::jsonb,
+            updated_at BIGINT NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 2
+          );
+        `);
+      })().catch((err) => {
+        schemaPromise = null;
+        throw err;
+      });
+    }
+    await schemaPromise;
+  }
+
+  return {
+    mode: 'postgres',
+    isPersistent: true,
+
+    async ping(): Promise<{ ok: boolean; error?: string }> {
+      try {
+        await ensureSchema();
+        await pool.query('SELECT 1 AS ok');
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Falha ao conectar no PostgreSQL.',
+        };
+      }
+    },
+
+    async readWorkspaces(): Promise<WorkspaceRecord[]> {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        'SELECT id, name, is_platform_default, created_at FROM leadradar_workspaces ORDER BY is_platform_default DESC, created_at ASC',
+      );
+      return normalizeWorkspaces(
+        rows.map((r) => ({
+          id: r.id,
+          name: r.name,
+          isPlatformDefault: Boolean(r.is_platform_default),
+          createdAt:
+            r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
+        })),
+      );
+    },
+
+    async writeWorkspaces(workspaces: WorkspaceRecord[]): Promise<void> {
+      await ensureSchema();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const ids = workspaces.map((w) => sanitizeWorkspaceId(w.id));
+        for (const ws of workspaces) {
+          const safeId = sanitizeWorkspaceId(ws.id);
+          await client.query(
+            `INSERT INTO leadradar_workspaces (id, name, is_platform_default, created_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO UPDATE SET
+               name = EXCLUDED.name,
+               is_platform_default = EXCLUDED.is_platform_default`,
+            [
+              safeId,
+              ws.name,
+              Boolean(ws.isPlatformDefault || safeId === DEFAULT_WORKSPACE_ID),
+              ws.createdAt || new Date().toISOString(),
+            ],
+          );
+        }
+        if (ids.length === 0) {
+          await client.query('DELETE FROM leadradar_workspaces');
+        } else {
+          await client.query('DELETE FROM leadradar_workspaces WHERE NOT (id = ANY($1::text[]))', [
+            ids,
+          ]);
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    async readUsers(): Promise<StoredUser[]> {
+      await ensureSchema();
+      const { rows } = await pool.query(
+        `SELECT id, workspace_id, name, username, role, permissions, is_platform_owner, salt, password_hash, created_at
+         FROM leadradar_users
+         ORDER BY is_platform_owner DESC, created_at ASC`,
+      );
+      return normalizeStoredUsers(
+        rows.map((r) => ({
+          id: r.id,
+          workspaceId: r.workspace_id,
+          name: r.name,
+          username: r.username,
+          role: r.role,
+          permissions: r.permissions as UserPermissions | undefined,
+          isPlatformOwner: Boolean(r.is_platform_owner),
+          salt: r.salt,
+          passwordHash: r.password_hash,
+          createdAt:
+            r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
+        })),
+      );
+    },
+
+    async writeUsers(users: StoredUser[]): Promise<void> {
+      await ensureSchema();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const ids = users.map((u) => u.id);
+        for (const u of users) {
+          await client.query(
+            `INSERT INTO leadradar_users
+               (id, workspace_id, name, username, role, permissions, is_platform_owner, salt, password_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+             ON CONFLICT (id) DO UPDATE SET
+               workspace_id = EXCLUDED.workspace_id,
+               name = EXCLUDED.name,
+               username = EXCLUDED.username,
+               role = EXCLUDED.role,
+               permissions = EXCLUDED.permissions,
+               is_platform_owner = EXCLUDED.is_platform_owner,
+               salt = EXCLUDED.salt,
+               password_hash = EXCLUDED.password_hash`,
+            [
+              u.id,
+              sanitizeWorkspaceId(u.workspaceId),
+              u.name,
+              u.username,
+              u.role,
+              JSON.stringify(u.permissions || {}),
+              Boolean(u.isPlatformOwner),
+              u.salt,
+              u.passwordHash,
+              u.createdAt || new Date().toISOString(),
+            ],
+          );
+        }
+        if (ids.length === 0) {
+          await client.query('DELETE FROM leadradar_users');
+        } else {
+          await client.query('DELETE FROM leadradar_users WHERE NOT (id = ANY($1::text[]))', [ids]);
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    },
+
+    async readState(workspaceId?: string): Promise<CrmPersistedState> {
+      await ensureSchema();
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      const isDefault = safeId === DEFAULT_WORKSPACE_ID;
+      const { rows } = await pool.query(
+        'SELECT lists, leads, arguments_db, updated_at, version FROM leadradar_crm_states WHERE workspace_id = $1',
+        [safeId],
+      );
+
+      if (rows.length === 0) {
+        return createSeedState(isDefault);
+      }
+
+      const row = rows[0];
+      return normalizePersistedState(
+        {
+          lists: Array.isArray(row.lists) ? (row.lists as CrmPersistedState['lists']) : undefined,
+          leads: Array.isArray(row.leads) ? (row.leads as CrmPersistedState['leads']) : undefined,
+          argumentsDb: Array.isArray(row.arguments_db)
+            ? (row.arguments_db as CrmPersistedState['argumentsDb'])
+            : undefined,
+          updatedAt: Number(row.updated_at) || 0,
+          version: Number(row.version) || CRM_STATE_VERSION,
+        },
+        isDefault ? INITIAL_LISTS : [],
+        isDefault ? INITIAL_LEADS : [],
+      );
+    },
+
+    async writeState(state: CrmPersistedState, workspaceId?: string): Promise<void> {
+      await ensureSchema();
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      await pool.query(
+        `INSERT INTO leadradar_crm_states (workspace_id, lists, leads, arguments_db, updated_at, version)
+         VALUES ($1, $2::jsonb, $3::jsonb, $4::jsonb, $5, $6)
+         ON CONFLICT (workspace_id) DO UPDATE SET
+           lists = EXCLUDED.lists,
+           leads = EXCLUDED.leads,
+           arguments_db = EXCLUDED.arguments_db,
+           updated_at = EXCLUDED.updated_at,
+           version = EXCLUDED.version`,
+        [
+          safeId,
+          JSON.stringify(state.lists),
+          JSON.stringify(state.leads),
+          JSON.stringify(state.argumentsDb),
+          Math.trunc(Number(state.updatedAt) || Date.now()),
+          state.version || CRM_STATE_VERSION,
+        ],
+      );
+    },
+
+    async deleteState(workspaceId: string): Promise<void> {
+      await ensureSchema();
+      const safeId = sanitizeWorkspaceId(workspaceId);
+      await pool.query('DELETE FROM leadradar_crm_states WHERE workspace_id = $1', [safeId]);
+    },
+  };
 }
 
 function resolveKvCredentials(options: StorageOptions): { url: string; token: string } | null {
@@ -447,6 +782,15 @@ function createFileStorage(dataDir: string, mode: 'filesystem' | 'ephemeral'): L
 }
 
 export function createStorage(options: StorageOptions = {}): LeadRadarStorage {
+  if (options.pgPool) {
+    return createPostgresStorage(options.databaseUrl || 'postgresql://localhost/mock', options.pgPool);
+  }
+
+  const pgUrl = resolvePostgresUrl(options);
+  if (pgUrl) {
+    return createPostgresStorage(pgUrl);
+  }
+
   const kv = resolveKvCredentials(options);
   if (kv) {
     const prefix = (options.keyPrefix ?? process.env.STORAGE_KEY_PREFIX ?? 'leadradar').trim() || 'leadradar';
