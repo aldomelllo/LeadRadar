@@ -677,7 +677,41 @@ test('PostgreSQL (Neon / Supabase) storage adapter auto-creates schema and persi
   });
 });
 
-test('Gemini Free Tier fallback recovers automatically when Google Search grounding returns 429 RESOURCE_EXHAUSTED', async () => {
+test('Gemini Free Tier fallback curates REAL web articles and maps exact verified article URLs by INDEX', async () => {
+  const { buildBrazilianSearchQueries, parseGoogleNewsRss } = await import('./webSearch.js');
+
+  // Verify RSS parser filters out social posts & crime news while preserving real B2B articles
+  const sampleRss = `<rss><channel>
+    <item>
+      <title>Avaliações no Google: como transformar estrelas em clientes - Portal Sorocaba.com</title>
+      <link>https://news.google.com/rss/articles/REAL_ARTICLE_1</link>
+      <source url="https://portalsorocaba.com.br">Portal Sorocaba.com</source>
+      <pubDate>Tue, 03 Nov 2026 08:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Post aleatório - Instagram</title>
+      <link>https://news.google.com/rss/articles/INSTA_POST</link>
+      <source url="https://instagram.com">Instagram</source>
+    </item>
+    <item>
+      <title>Suspeito é morto em operação policial - Portal X</title>
+      <link>https://news.google.com/rss/articles/CRIME_ITEM</link>
+      <source url="https://portalx.com.br">Portal X</source>
+    </item>
+  </channel></rss>`;
+
+  const parsedRss = parseGoogleNewsRss(sampleRss);
+  assert.equal(parsedRss.length, 1);
+  assert.equal(parsedRss[0].title, 'Avaliações no Google: como transformar estrelas em clientes');
+  assert.equal(parsedRss[0].source, 'Portal Sorocaba.com');
+  assert.equal(parsedRss[0].url, 'https://news.google.com/rss/articles/REAL_ARTICLE_1');
+
+  const queries = buildBrazilianSearchQueries(
+    'Advocacia',
+    'Importância de ter site próprio, impacto das avaliações no Google Meu Negócio',
+  );
+  assert.ok(queries.length >= 2);
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-gemini-429-'));
   const calls: Array<{ model: string; hasTools: boolean }> = [];
 
@@ -697,19 +731,38 @@ test('Gemini Free Tier fallback recovers automatically when Google Search ground
           );
         }
 
+        // Model returns INDEX references to real articles (and even if it tried to add LINK, server ignores it)
         return {
           text: `---ITEM---
-HEAD: Site próprio gera confiança imediata no Google
-RESUMO: Empresas com site próprio convertem mais clientes vindos do Google Meu Negócio do que perfis que dependem apenas de redes sociais.
-LINK: https://sebrae.com.br
+INDEX: 1
+HEAD: Estratégias de marketing jurídico ampliam fechamento de contratos
+RESUMO: Conforme matéria publicada em Direito News, advogados relatam resultados expressivos ao estruturar marketing jurídico digital para captar clientes com intenção ativa.
 ---ITEM---
-HEAD: Ficha GMN atualizada aumenta ligações locais
-RESUMO: Negócios com fotos recentes e horários corretos recebem mais cliques em rotas e ligações de clientes prontos para comprar.
-LINK: https://www.thinkwithgoogle.com/intl/pt-br/`,
+INDEX: 2
+HEAD: Avaliações no Google transformam buscas locais em novos clientes
+RESUMO: Segundo publicação do Portal Sorocaba.com, gerenciar e responder avaliações no Perfil da Empresa no Google gera confiança imediata e atrai clientes prontos para fechar.`,
         };
       },
     },
   };
+
+  const mockSearchArticles = async () => ({
+    provider: 'google_news_rss' as const,
+    articles: [
+      {
+        title: 'Advogados relatam resultados expressivos após estratégia de marketing jurídico',
+        source: 'Direito News',
+        url: 'https://direitonews.com.br/materia-real-marketing-juridico-2026',
+        publishedAt: 'Tue, 10 Nov 2026 10:00:00 GMT',
+      },
+      {
+        title: 'Avaliações no Google: como pedir, responder e transformar as estrelas em clientes',
+        source: 'Portal Sorocaba.com',
+        url: 'https://portalsorocaba.com.br/materia-real-avaliacoes-google-2026',
+        publishedAt: 'Tue, 03 Nov 2026 08:00:00 GMT',
+      },
+    ],
+  });
 
   try {
     const storage = createStorage({
@@ -723,6 +776,7 @@ LINK: https://www.thinkwithgoogle.com/intl/pt-br/`,
       storage,
       sessionSecret: 'gemini-fallback-secret-123',
       genAiClient: mockAi,
+      searchArticles: mockSearchArticles,
     });
 
     await withServer(app, async (baseUrl) => {
@@ -741,22 +795,32 @@ LINK: https://www.thinkwithgoogle.com/intl/pt-br/`,
         Authorization: `Bearer ${token}`,
       };
 
-      // 1. Arguments research falls back cleanly from grounded 429 -> free ungrounded text
+      // 1. Arguments research falls back cleanly from grounded 429 -> real articles + Gemini INDEX curation
       const res = await fetch(`${baseUrl}/api/arguments/research`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          niche: 'Clínicas Odontológicas',
-          topics: 'cliente acha que só Instagram basta',
+          niche: 'Advocacia',
+          topics: 'site próprio, avaliações Google Meu Negócio',
         }),
       });
       assert.equal(res.status, 200);
       const data = (await res.json()) as {
         candidates: Array<{ head: string; summary: string; sourceLink: string }>;
         usedGrounding: boolean;
+        searchProvider: string;
       };
-      assert.equal(data.usedGrounding, false);
+      assert.equal(data.usedGrounding, true);
+      assert.equal(data.searchProvider, 'google_news_rss');
       assert.equal(data.candidates.length, 2);
+      assert.equal(
+        data.candidates[0].sourceLink,
+        'https://direitonews.com.br/materia-real-marketing-juridico-2026',
+      );
+      assert.equal(
+        data.candidates[1].sourceLink,
+        'https://portalsorocaba.com.br/materia-real-avaliacoes-google-2026',
+      );
       assert.equal(calls[0].hasTools, true);
       assert.equal(calls[1].hasTools, false);
 

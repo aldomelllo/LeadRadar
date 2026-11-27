@@ -188,6 +188,7 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
         candidates?: ArgumentCandidate[];
         cached?: boolean;
         usedGrounding?: boolean;
+        searchProvider?: string;
         error?: string;
       };
 
@@ -201,13 +202,20 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
       if (list.length === 0) {
         setResearchNotice('Nenhuma referência sólida retornada para esses termos. Tente detalhar o assunto.');
       } else {
+        const providerLabels: Record<string, string> = {
+          google_news_rss: 'Google Notícias · matérias reais',
+          serper: 'Google Search (Serper) · matérias reais',
+          tavily: 'Web Search (Tavily) · matérias reais',
+          gemini_grounding: 'Google Search · fontes verificadas',
+        };
+        const providerTag = data.searchProvider ? providerLabels[data.searchProvider] || '' : '';
         const modeTag = data.cached
           ? ' (cache econômico)'
-          : data.usedGrounding === false
-            ? ' (modo gratuito Gemini — revise os links se necessário)'
+          : providerTag
+            ? ` (${providerTag})`
             : '';
         setResearchNotice(
-          `${list.length} sugestão(ões) encontrada(s)${modeTag}. Leia, edite se quiser e clique em "Aprovar" para salvar no FAQ.`,
+          `${list.length} sugestão(ões) encontrada(s)${modeTag}. Clique em "Conferir fonte original" para abrir a matéria real antes de aprovar.`,
         );
       }
     } catch {

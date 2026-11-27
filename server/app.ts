@@ -41,6 +41,10 @@ import {
   type StoredUser,
   type WorkspaceRecord,
 } from './storage.js';
+import {
+  searchRealBrazilianArticles,
+  type WebSearchResult,
+} from './webSearch.js';
 
 export interface GenAiClientLike {
   models: {
@@ -57,6 +61,7 @@ export interface CreateApiAppOptions {
   sessionSecret?: string;
   geminiModel?: string;
   genAiClient?: GenAiClientLike | null;
+  searchArticles?: (niche: string, topics: string) => Promise<WebSearchResult>;
 }
 
 const SESSION_COOKIE_NAME = 'leadradar_session';
@@ -377,7 +382,12 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
   // 30-minute in-memory cache for guided FAQ research to conserve tokens
   const researchCache = new Map<
     string,
-    { expiresAt: number; candidates: ArgumentCandidate[]; usedGrounding: boolean }
+    {
+      expiresAt: number;
+      candidates: ArgumentCandidate[];
+      usedGrounding: boolean;
+      searchProvider: string;
+    }
   >();
 
   async function ensureDefaultWorkspace(preferredName?: string): Promise<WorkspaceRecord[]> {
@@ -1518,6 +1528,7 @@ SITE: <url ou vazio>`,
           candidates: cached.candidates,
           cached: true,
           usedGrounding: cached.usedGrounding,
+          searchProvider: cached.searchProvider,
         });
         return;
       }
@@ -1531,70 +1542,156 @@ SITE: <url ou vazio>`,
       }
 
       try {
-        const groundedPrompt = `Pesquise dados reais e fontes confiáveis no Brasil (ex: Sebrae, Google, IBGE, associações do setor) para embasar argumentos comerciais de vendas B2B.
+        // 1. Try Gemini native Google Search Grounding first (active on Tier 1 / paid keys)
+        let candidates: ArgumentCandidate[] = [];
+        let searchProvider = 'gemini_grounding';
+        let modelUsed = geminiModel;
+
+        try {
+          const groundedPrompt = `Pesquise matérias e estudos reais publicados no Brasil (ex: Sebrae, Think with Google, IBGE, portais jurídicos/de negócios) para embasar argumentos comerciais de vendas B2B.
 Nicho: ${cleanNiche}
 Assuntos / Objeções: ${cleanTopics}
 
-Retorne exatamente 3 a 4 argumentos curtos no formato abaixo (sem introdução ou conclusão, usando "---ITEM---" entre eles):
+Retorne exatamente 3 a 4 argumentos curtos baseados nas matérias encontradas (sem introdução ou conclusão, usando "---ITEM---" entre eles):
 ---ITEM---
 HEAD: título curto e direto do argumento
-RESUMO: 2 a 3 frases objetivas com o dado/estudo pronto para usar em conversa comercial
-LINK: URL real da fonte pesquisada (https://...)`;
+RESUMO: 2 a 3 frases objetivas com o dado/estudo real da matéria, pronto para usar em conversa comercial`;
 
-        const ungroundedPrompt = `Crie argumentos comerciais B2B objetivos e persuasivos em português do Brasil para contornar objeções de vendas no nicho abaixo, baseados em boas práticas consolidadas de mercado digital (Sebrae, Think with Google, Google Meu Negócio e comportamento do consumidor local).
-Nicho: ${cleanNiche}
-Assuntos / Objeções: ${cleanTopics}
+          const grounded = await generateWithFreeTierFallback(ai, {
+            primaryModel: geminiModel,
+            groundedPrompt,
+            tryGrounding: true,
+            allowUngroundedFallback: false,
+          });
+          modelUsed = grounded.modelUsed;
 
-IMPORTANTE: Não invente URLs de artigos específicos que você não possa verificar. Em LINK, informe apenas o portal institucional principal confiável relacionado (ex: https://sebrae.com.br ou https://www.thinkwithgoogle.com/intl/pt-br/) ou deixe vazio.
+          const groundingSources = collectGroundingUrls(grounded.response);
+          if (groundingSources.length > 0) {
+            const rawText = grounded.response.text || '';
+            const blocks = rawText
+              .split(/---ITEM---/i)
+              .map((b) => b.trim())
+              .filter((b) => b.length > 15);
 
-Retorne exatamente 3 a 4 argumentos curtos no formato abaixo (sem introdução ou conclusão, usando "---ITEM---" entre eles):
----ITEM---
-HEAD: título curto e direto do argumento
-RESUMO: 2 a 3 frases objetivas prontas para usar na conversa comercial
-LINK: URL institucional ou vazio`;
+            blocks.forEach((block, idx) => {
+              const headMatch = block.match(/HEAD:\s*(.+)/i);
+              const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\nLINK:|$)/i);
+              const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
+              const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
+              const verifiedSource = groundingSources[idx]?.uri;
 
-        const { response, usedGrounding, modelUsed } = await generateWithFreeTierFallback(ai, {
-          primaryModel: geminiModel,
-          groundedPrompt,
-          ungroundedPrompt,
-          tryGrounding: true,
-          allowUngroundedFallback: true,
-        });
-
-        const rawText = response.text || '';
-        const groundingSources = collectGroundingUrls(response);
-        const blocks = rawText
-          .split(/---ITEM---/i)
-          .map((b) => b.trim())
-          .filter((b) => b.length > 15);
-
-        const candidates: ArgumentCandidate[] = [];
-        blocks.forEach((block, idx) => {
-          const headMatch = block.match(/HEAD:\s*(.+)/i);
-          const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\nLINK:|$)/i);
-          const linkMatch = block.match(/LINK:\s*(https?:\/\/[^\s]+)/i);
-
-          const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
-          const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
-          const parsedLink = sanitizeHttpUrl(linkMatch?.[1]?.replace(/[.,;:!?]+$/, ''));
-          const fallbackGrounding = groundingSources[idx]?.uri || groundingSources[0]?.uri || '';
-
-          if (head && summary) {
-            candidates.push({
-              id: `cand-${Date.now()}-${idx}`,
-              niche: cleanNiche,
-              topic: cleanTopics,
-              head,
-              summary,
-              sourceLink: parsedLink || fallbackGrounding,
+              if (head && summary && verifiedSource) {
+                candidates.push({
+                  id: `cand-${Date.now()}-${idx}`,
+                  niche: cleanNiche,
+                  topic: cleanTopics,
+                  head,
+                  summary,
+                  sourceLink: verifiedSource,
+                });
+              }
             });
           }
-        });
+        } catch (groundingErr) {
+          if (!isGeminiRetryableError(groundingErr)) {
+            throw groundingErr;
+          }
+          // Grounding unavailable on Gemini Free Tier (429) -> proceed to real web article search
+        }
+
+        // 2. Real Web Article Search (Serper / Tavily / Free Google News RSS pt-BR) + Gemini Free-Tier curation
+        if (candidates.length === 0) {
+          const searchFn = options.searchArticles ?? searchRealBrazilianArticles;
+          const webResult = await searchFn(cleanNiche, cleanTopics);
+          searchProvider = webResult.provider;
+
+          if (webResult.articles.length === 0) {
+            res.status(422).json({
+              error:
+                'Não encontramos matérias reais publicadas para esses termos exatos. Tente termos um pouco mais curtos e diretos (ex.: "marketing jurídico", "avaliações Google", "site próprio").',
+            });
+            return;
+          }
+
+          const articlesCatalog = webResult.articles
+            .map((a, i) => {
+              const parts = [`[${i + 1}] Título: "${a.title}"`, `Veículo: ${a.source}`];
+              if (a.publishedAt) parts.push(`Data: ${a.publishedAt}`);
+              if (a.snippet) parts.push(`Trecho: ${a.snippet}`);
+              return parts.join(' | ');
+            })
+            .join('\n');
+
+          const curationPrompt = `Você é um curador de argumentos comerciais B2B no Brasil.
+Nicho alvo: ${cleanNiche}
+Assuntos / Objeções do vendedor: ${cleanTopics}
+
+Abaixo estão MATÉRIAS REAIS recém-buscadas na web. Escolha EXATAMENTE 3 a 4 matérias dessa lista que sejam realmente úteis e pertinentes para embasar uma conversa comercial sobre esse nicho/assunto (descarte notícias irrelevantes ou fora de contexto).
+
+REGRAS OBRIGATÓRIAS:
+- Use APENAS matérias da lista abaixo, indicando o número exato em INDEX.
+- NÃO invente estatísticas, porcentagens ou fatos que não estejam implícitos no título/trecho da matéria escolhida.
+- Cite o nome do veículo real (ex.: "Conforme matéria publicada em ...") no resumo para dar credibilidade.
+
+LISTA DE MATÉRIAS REAIS:
+${articlesCatalog}
+
+Retorne APENAS no formato abaixo (usando "---ITEM---" entre cada item):
+---ITEM---
+INDEX: número da matéria escolhida (apenas o dígito, ex: 1)
+HEAD: título curto e direto do argumento comercial baseado nessa matéria
+RESUMO: 2 a 3 frases objetivas conectando o tema real da matéria ao argumento de venda`;
+
+          const curated = await generateWithFreeTierFallback(ai, {
+            primaryModel: geminiModel,
+            groundedPrompt: curationPrompt,
+            tryGrounding: false,
+            allowUngroundedFallback: true,
+          });
+          modelUsed = curated.modelUsed;
+
+          const rawText = curated.response.text || '';
+          const blocks = rawText
+            .split(/---ITEM---/i)
+            .map((b) => b.trim())
+            .filter((b) => b.length > 15);
+
+          const usedIndexes = new Set<number>();
+          blocks.forEach((block, idx) => {
+            const indexMatch = block.match(/INDEX:\s*\[?(\d+)\]?/i);
+            const headMatch = block.match(/HEAD:\s*(.+)/i);
+            const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\n(?:INDEX|HEAD|LINK):|$)/i);
+
+            const articleNum = indexMatch ? Number(indexMatch[1]) : NaN;
+            const article =
+              Number.isInteger(articleNum) &&
+              articleNum >= 1 &&
+              articleNum <= webResult.articles.length
+                ? webResult.articles[articleNum - 1]
+                : null;
+
+            const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
+            const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
+
+            if (article && !usedIndexes.has(articleNum) && head && summary) {
+              usedIndexes.add(articleNum);
+              candidates.push({
+                id: `cand-${Date.now()}-${idx}`,
+                niche: cleanNiche,
+                topic: cleanTopics,
+                head,
+                summary,
+                // Always attach the REAL verified URL directly from the search result
+                sourceLink: article.url,
+              });
+            }
+          });
+        }
 
         if (candidates.length === 0) {
           res.status(422).json({
             error:
-              'A pesquisa não retornou argumentos estruturados para estes termos. Tente assuntos mais específicos.',
+              'Encontramos resultados na web, mas nenhum suficientemente relevante para estes termos. Tente termos mais objetivos (ex.: "marketing jurídico", "avaliações Google Meu Negócio").',
           });
           return;
         }
@@ -1602,10 +1699,17 @@ LINK: URL institucional ou vazio`;
         researchCache.set(cacheKey, {
           expiresAt: Date.now() + 1000 * 60 * 30,
           candidates,
-          usedGrounding,
+          usedGrounding: true,
+          searchProvider,
         });
 
-        res.json({ candidates, cached: false, usedGrounding, modelUsed });
+        res.json({
+          candidates,
+          cached: false,
+          usedGrounding: true,
+          searchProvider,
+          modelUsed,
+        });
       } catch (err) {
         if (isGeminiQuotaError(err)) {
           res.status(429).json({
