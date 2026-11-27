@@ -42,10 +42,21 @@ import {
   type WorkspaceRecord,
 } from './storage.js';
 
+export interface GenAiClientLike {
+  models: {
+    generateContent(params: {
+      model: string;
+      contents: string;
+      config?: Record<string, unknown>;
+    }): Promise<{ text?: string; candidates?: unknown[] }>;
+  };
+}
+
 export interface CreateApiAppOptions {
   storage?: LeadRadarStorage;
   sessionSecret?: string;
   geminiModel?: string;
+  genAiClient?: GenAiClientLike | null;
 }
 
 const SESSION_COOKIE_NAME = 'leadradar_session';
@@ -177,10 +188,116 @@ function getMapsApiKey(): string {
   return (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 }
 
-function getGenAiClient(): GoogleGenAI | null {
+function getGenAiClient(override?: GenAiClientLike | null): GenAiClientLike | null {
+  if (override !== undefined) return override;
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({ apiKey }) as unknown as GenAiClientLike;
+}
+
+const GEMINI_FREE_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
+
+function isGeminiQuotaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  const status = (err as { status?: number; code?: number })?.status ??
+    (err as { status?: number; code?: number })?.code;
+  return (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit') ||
+    msg.includes('rate-limit')
+  );
+}
+
+function isGeminiRetryableError(err: unknown): boolean {
+  if (isGeminiQuotaError(err)) return true;
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  const status = (err as { status?: number; code?: number })?.status ??
+    (err as { status?: number; code?: number })?.code;
+  return (
+    status === 404 ||
+    status === 400 ||
+    status === 503 ||
+    msg.includes('not found') ||
+    msg.includes('not supported') ||
+    msg.includes('not available') ||
+    msg.includes('overloaded')
+  );
+}
+
+function supportsLowThinking(model: string): boolean {
+  const m = model.toLowerCase();
+  return m.includes('gemini-4') || m.includes('gemini-3.8') || m.includes('gemini-3.6');
+}
+
+async function generateWithFreeTierFallback(
+  ai: GenAiClientLike,
+  params: {
+    primaryModel: string;
+    groundedPrompt: string;
+    ungroundedPrompt?: string;
+    tryGrounding: boolean;
+    allowUngroundedFallback: boolean;
+  },
+): Promise<{
+  response: { text?: string; candidates?: unknown[] };
+  usedGrounding: boolean;
+  modelUsed: string;
+}> {
+  const candidateModels = Array.from(
+    new Set([params.primaryModel, ...GEMINI_FREE_FALLBACK_MODELS]),
+  );
+
+  let lastError: unknown;
+
+  // 1. Try grounded call first (works automatically when project has Tier 1 / billing enabled)
+  if (params.tryGrounding) {
+    try {
+      const config: Record<string, unknown> = {
+        tools: [{ googleSearch: {} }],
+      };
+      if (supportsLowThinking(params.primaryModel)) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+      const response = await ai.models.generateContent({
+        model: params.primaryModel,
+        contents: params.groundedPrompt,
+        config,
+      });
+      return { response, usedGrounding: true, modelUsed: params.primaryModel };
+    } catch (err) {
+      lastError = err;
+      if (!params.allowUngroundedFallback || !isGeminiRetryableError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  // 2. Ungrounded Free-Tier fallback (Gemini Free Tier allows text generation without Google Search grounding)
+  const textPrompt = params.ungroundedPrompt ?? params.groundedPrompt;
+  for (const model of candidateModels) {
+    try {
+      const config: Record<string, unknown> = {};
+      if (supportsLowThinking(model)) {
+        config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+      }
+      const response = await ai.models.generateContent({
+        model,
+        contents: textPrompt,
+        ...(Object.keys(config).length > 0 ? { config } : {}),
+      });
+      return { response, usedGrounding: false, modelUsed: model };
+    } catch (err) {
+      lastError = err;
+      if (!isGeminiRetryableError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 function collectGroundingUrls(response: unknown): Array<{ title: string; uri: string }> {
@@ -258,7 +375,10 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
 
   const revokedTokens = new Set<string>();
   // 30-minute in-memory cache for guided FAQ research to conserve tokens
-  const researchCache = new Map<string, { expiresAt: number; candidates: ArgumentCandidate[] }>();
+  const researchCache = new Map<
+    string,
+    { expiresAt: number; candidates: ArgumentCandidate[]; usedGrounding: boolean }
+  >();
 
   async function ensureDefaultWorkspace(preferredName?: string): Promise<WorkspaceRecord[]> {
     const workspaces = await storage.readWorkspaces();
@@ -1247,7 +1367,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
         return;
       }
 
-      const ai = getGenAiClient();
+      const ai = getGenAiClient(options.genAiClient);
       if (!ai) {
         res.status(503).json({
           error: 'Chave da API Gemini não configurada no servidor (variável de ambiente GEMINI_API_KEY).',
@@ -1256,19 +1376,18 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       }
 
       try {
-        const searchResponse = await ai.models.generateContent({
-          model: geminiModel,
-          contents: `Encontre URLs oficiais (Instagram, Facebook, LinkedIn e Site oficial) de "${name}" em "${city}"${
+        const { response: searchResponse } = await generateWithFreeTierFallback(ai, {
+          primaryModel: geminiModel,
+          groundedPrompt: `Encontre URLs oficiais (Instagram, Facebook, LinkedIn e Site oficial) de "${name}" em "${city}"${
             website ? ` (site atual: ${website})` : ''
           }. Responda de forma ultracurta, apenas listando:
 INSTAGRAM: <url ou vazio>
 FACEBOOK: <url ou vazio>
 LINKEDIN: <url ou vazio>
 SITE: <url ou vazio>`,
-          config: {
-            tools: [{ googleSearch: {} }],
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
+          tryGrounding: true,
+          // Never fabricate social media URLs without real web search grounding
+          allowUngroundedFallback: false,
         });
 
         const rawText = searchResponse.text || '';
@@ -1355,6 +1474,14 @@ SITE: <url ou vazio>`,
               : 'Auditoria concluída, mas não encontramos perfis públicos confirmados para este nome. Você pode inserir os links manualmente abaixo.',
         });
       } catch (err) {
+        if (isGeminiQuotaError(err)) {
+          res.status(429).json({
+            quotaExceeded: true,
+            error:
+              'A busca automática na web (Google Search Grounding) exige faturamento ativo na API Gemini (o Tier 1 inclui 5.000 buscas grátis/mês). Enquanto estiver no plano gratuito sem cartão, você pode colar os links das redes manualmente abaixo.',
+          });
+          return;
+        }
         res.status(500).json({
           error:
             err instanceof Error
@@ -1366,7 +1493,7 @@ SITE: <url ou vazio>`,
   );
 
   // =========================================================================
-  // CURATED NICHE ARGUMENTS / FAQ RESEARCH (Single-pass + 30m cache)
+  // CURATED NICHE ARGUMENTS / FAQ RESEARCH (Single-pass + 30m cache + Free-tier fallback)
   // =========================================================================
   app.post(
     '/api/arguments/research',
@@ -1387,11 +1514,15 @@ SITE: <url ou vazio>`,
       const cacheKey = `${cleanNiche.toLowerCase()}::${cleanTopics.toLowerCase()}`;
       const cached = researchCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
-        res.json({ candidates: cached.candidates, cached: true });
+        res.json({
+          candidates: cached.candidates,
+          cached: true,
+          usedGrounding: cached.usedGrounding,
+        });
         return;
       }
 
-      const ai = getGenAiClient();
+      const ai = getGenAiClient(options.genAiClient);
       if (!ai) {
         res.status(503).json({
           error: 'Chave da API Gemini não configurada no servidor (variável de ambiente GEMINI_API_KEY).',
@@ -1400,9 +1531,7 @@ SITE: <url ou vazio>`,
       }
 
       try {
-        const response = await ai.models.generateContent({
-          model: geminiModel,
-          contents: `Pesquise dados reais e fontes confiáveis no Brasil (ex: Sebrae, Google, IBGE, associações do setor) para embasar argumentos comerciais de vendas B2B.
+        const groundedPrompt = `Pesquise dados reais e fontes confiáveis no Brasil (ex: Sebrae, Google, IBGE, associações do setor) para embasar argumentos comerciais de vendas B2B.
 Nicho: ${cleanNiche}
 Assuntos / Objeções: ${cleanTopics}
 
@@ -1410,11 +1539,26 @@ Retorne exatamente 3 a 4 argumentos curtos no formato abaixo (sem introdução o
 ---ITEM---
 HEAD: título curto e direto do argumento
 RESUMO: 2 a 3 frases objetivas com o dado/estudo pronto para usar em conversa comercial
-LINK: URL real da fonte pesquisada (https://...)`,
-          config: {
-            tools: [{ googleSearch: {} }],
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
+LINK: URL real da fonte pesquisada (https://...)`;
+
+        const ungroundedPrompt = `Crie argumentos comerciais B2B objetivos e persuasivos em português do Brasil para contornar objeções de vendas no nicho abaixo, baseados em boas práticas consolidadas de mercado digital (Sebrae, Think with Google, Google Meu Negócio e comportamento do consumidor local).
+Nicho: ${cleanNiche}
+Assuntos / Objeções: ${cleanTopics}
+
+IMPORTANTE: Não invente URLs de artigos específicos que você não possa verificar. Em LINK, informe apenas o portal institucional principal confiável relacionado (ex: https://sebrae.com.br ou https://www.thinkwithgoogle.com/intl/pt-br/) ou deixe vazio.
+
+Retorne exatamente 3 a 4 argumentos curtos no formato abaixo (sem introdução ou conclusão, usando "---ITEM---" entre eles):
+---ITEM---
+HEAD: título curto e direto do argumento
+RESUMO: 2 a 3 frases objetivas prontas para usar na conversa comercial
+LINK: URL institucional ou vazio`;
+
+        const { response, usedGrounding, modelUsed } = await generateWithFreeTierFallback(ai, {
+          primaryModel: geminiModel,
+          groundedPrompt,
+          ungroundedPrompt,
+          tryGrounding: true,
+          allowUngroundedFallback: true,
         });
 
         const rawText = response.text || '';
@@ -1458,10 +1602,19 @@ LINK: URL real da fonte pesquisada (https://...)`,
         researchCache.set(cacheKey, {
           expiresAt: Date.now() + 1000 * 60 * 30,
           candidates,
+          usedGrounding,
         });
 
-        res.json({ candidates, cached: false });
+        res.json({ candidates, cached: false, usedGrounding, modelUsed });
       } catch (err) {
+        if (isGeminiQuotaError(err)) {
+          res.status(429).json({
+            quotaExceeded: true,
+            error:
+              'Limite temporário de requisições da sua chave Gemini API atingido. Aguarde cerca de 1 minuto e tente novamente, ou verifique sua cota em aistudio.google.com/rate-limit.',
+          });
+          return;
+        }
         res.status(500).json({
           error:
             err instanceof Error
@@ -1491,23 +1644,22 @@ LINK: URL real da fonte pesquisada (https://...)`,
       }
 
       const fallbackMessage = buildSuggestedWhatsAppMessage(lead, tone);
-      const ai = getGenAiClient();
+      const ai = getGenAiClient(options.genAiClient);
       if (!ai) {
         res.json({ message: fallbackMessage, aiGenerated: false });
         return;
       }
 
       try {
-        const response = await ai.models.generateContent({
-          model: geminiModel,
-          contents: `Escreva 1 mensagem curta de WhatsApp B2B (máx 4 linhas, tom ${tone}, sem hashtags, pt-BR) para:
+        const { response } = await generateWithFreeTierFallback(ai, {
+          primaryModel: geminiModel,
+          groundedPrompt: `Escreva 1 mensagem curta de WhatsApp B2B (máx 4 linhas, tom ${tone}, sem hashtags, pt-BR) para:
 Empresa: ${lead.name} | Nicho: ${lead.niche} | Cidade: ${lead.city}
 Site: ${lead.websiteStatus} | Redes: ${lead.socialStatus} | GMN: ${lead.gmnLastUpdateLabel}
 Serviços: ${lead.recommendedServices.slice(0, 3).join(', ')}
 Retorne somente o texto final.`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          },
+          tryGrounding: false,
+          allowUngroundedFallback: true,
         });
 
         const generated = (response.text || '').trim();

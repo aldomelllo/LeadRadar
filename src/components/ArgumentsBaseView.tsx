@@ -187,6 +187,7 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
       const data = (await res.json()) as {
         candidates?: ArgumentCandidate[];
         cached?: boolean;
+        usedGrounding?: boolean;
         error?: string;
       };
 
@@ -200,8 +201,13 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
       if (list.length === 0) {
         setResearchNotice('Nenhuma referência sólida retornada para esses termos. Tente detalhar o assunto.');
       } else {
+        const modeTag = data.cached
+          ? ' (cache econômico)'
+          : data.usedGrounding === false
+            ? ' (modo gratuito Gemini — revise os links se necessário)'
+            : '';
         setResearchNotice(
-          `${list.length} sugestão(ões) encontrada(s)${data.cached ? ' (cache econômico)' : ''}. Leia, edite se quiser e clique em "Aprovar" para salvar no FAQ.`,
+          `${list.length} sugestão(ões) encontrada(s)${modeTag}. Leia, edite se quiser e clique em "Aprovar" para salvar no FAQ.`,
         );
       }
     } catch {

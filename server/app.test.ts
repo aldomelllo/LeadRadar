@@ -677,6 +677,105 @@ test('PostgreSQL (Neon / Supabase) storage adapter auto-creates schema and persi
   });
 });
 
+test('Gemini Free Tier fallback recovers automatically when Google Search grounding returns 429 RESOURCE_EXHAUSTED', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-gemini-429-'));
+  const calls: Array<{ model: string; hasTools: boolean }> = [];
+
+  const mockAi = {
+    models: {
+      async generateContent(params: {
+        model: string;
+        contents: string;
+        config?: Record<string, unknown>;
+      }) {
+        const hasTools = Boolean(params.config?.tools);
+        calls.push({ model: params.model, hasTools });
+
+        if (hasTools) {
+          throw new Error(
+            '{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}',
+          );
+        }
+
+        return {
+          text: `---ITEM---
+HEAD: Site próprio gera confiança imediata no Google
+RESUMO: Empresas com site próprio convertem mais clientes vindos do Google Meu Negócio do que perfis que dependem apenas de redes sociais.
+LINK: https://sebrae.com.br
+---ITEM---
+HEAD: Ficha GMN atualizada aumenta ligações locais
+RESUMO: Negócios com fotos recentes e horários corretos recebem mais cliques em rotas e ligações de clientes prontos para comprar.
+LINK: https://www.thinkwithgoogle.com/intl/pt-br/`,
+        };
+      },
+    },
+  };
+
+  try {
+    const storage = createStorage({
+      dataDir: tmpDir,
+      isVercel: false,
+      databaseUrl: '',
+      kvUrl: '',
+      kvToken: '',
+    });
+    const app = createApiApp({
+      storage,
+      sessionSecret: 'gemini-fallback-secret-123',
+      genAiClient: mockAi,
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Admin Gemini',
+          username: 'admin.gemini',
+          password: 'Password@123',
+        }),
+      });
+      const { token } = (await regRes.json()) as { token: string };
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
+
+      // 1. Arguments research falls back cleanly from grounded 429 -> free ungrounded text
+      const res = await fetch(`${baseUrl}/api/arguments/research`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          niche: 'Clínicas Odontológicas',
+          topics: 'cliente acha que só Instagram basta',
+        }),
+      });
+      assert.equal(res.status, 200);
+      const data = (await res.json()) as {
+        candidates: Array<{ head: string; summary: string; sourceLink: string }>;
+        usedGrounding: boolean;
+      };
+      assert.equal(data.usedGrounding, false);
+      assert.equal(data.candidates.length, 2);
+      assert.equal(calls[0].hasTools, true);
+      assert.equal(calls[1].hasTools, false);
+
+      // 2. Social enrich returns friendly 429 message instead of raw JSON or hallucinated URLs
+      const socialRes = await fetch(`${baseUrl}/api/leads/enrich-social`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: 'Clínica Exemplo', city: 'São Paulo, SP' }),
+      });
+      assert.equal(socialRes.status, 429);
+      const socialData = (await socialRes.json()) as { quotaExceeded?: boolean; error?: string };
+      assert.equal(socialData.quotaExceeded, true);
+      assert.ok(socialData.error?.includes('Google Search Grounding'));
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Vercel serverless entry point (api/index.ts) exports a valid Express request handler', async () => {
   const mod = await import('../api/index.js');
   assert.equal(typeof mod.default, 'function');
