@@ -201,6 +201,23 @@ function getGenAiClient(override?: GenAiClientLike | null): GenAiClientLike | nu
 }
 
 const GEMINI_FREE_FALLBACK_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
+const GEMINI_CALL_TIMEOUT_MS = 18_000;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timeout após ${Math.round(ms / 1000)}s em ${label}`));
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function isGeminiQuotaError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
@@ -224,11 +241,17 @@ function isGeminiRetryableError(err: unknown): boolean {
   return (
     status === 404 ||
     status === 400 ||
+    status === 500 ||
+    status === 502 ||
     status === 503 ||
+    status === 504 ||
     msg.includes('not found') ||
     msg.includes('not supported') ||
     msg.includes('not available') ||
-    msg.includes('overloaded')
+    msg.includes('overloaded') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('aborted')
   );
 }
 
@@ -241,10 +264,12 @@ async function generateWithFreeTierFallback(
   ai: GenAiClientLike,
   params: {
     primaryModel: string;
+    candidateModels?: string[];
     groundedPrompt: string;
     ungroundedPrompt?: string;
     tryGrounding: boolean;
     allowUngroundedFallback: boolean;
+    timeoutMs?: number;
   },
 ): Promise<{
   response: { text?: string; candidates?: unknown[] };
@@ -252,8 +277,9 @@ async function generateWithFreeTierFallback(
   modelUsed: string;
 }> {
   const candidateModels = Array.from(
-    new Set([params.primaryModel, ...GEMINI_FREE_FALLBACK_MODELS]),
+    new Set(params.candidateModels ?? [params.primaryModel, ...GEMINI_FREE_FALLBACK_MODELS]),
   );
+  const timeoutMs = params.timeoutMs ?? GEMINI_CALL_TIMEOUT_MS;
 
   let lastError: unknown;
 
@@ -266,11 +292,15 @@ async function generateWithFreeTierFallback(
       if (supportsLowThinking(params.primaryModel)) {
         config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
-      const response = await ai.models.generateContent({
-        model: params.primaryModel,
-        contents: params.groundedPrompt,
-        config,
-      });
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model: params.primaryModel,
+          contents: params.groundedPrompt,
+          config,
+        }),
+        timeoutMs,
+        `Gemini grounding (${params.primaryModel})`,
+      );
       return { response, usedGrounding: true, modelUsed: params.primaryModel };
     } catch (err) {
       lastError = err;
@@ -288,11 +318,15 @@ async function generateWithFreeTierFallback(
       if (supportsLowThinking(model)) {
         config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
-      const response = await ai.models.generateContent({
-        model,
-        contents: textPrompt,
-        ...(Object.keys(config).length > 0 ? { config } : {}),
-      });
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: textPrompt,
+          ...(Object.keys(config).length > 0 ? { config } : {}),
+        }),
+        timeoutMs,
+        `Gemini (${model})`,
+      );
       return { response, usedGrounding: false, modelUsed: model };
     } catch (err) {
       lastError = err;
@@ -379,6 +413,11 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
   const geminiModel = (options.geminiModel ?? process.env.GEMINI_MODEL ?? 'gemini-4-hydrogen').trim();
 
   const revokedTokens = new Set<string>();
+  // Remember when Google Search Grounding returned 429 on a Free-Tier Gemini key so
+  // subsequent research calls jump straight to real web article search without wasting latency.
+  let groundingBlockedUntil = 0;
+  const GROUNDING_COOLDOWN_MS = 1000 * 60 * 60 * 6; // 6 hours
+
   // 30-minute in-memory cache for guided FAQ research to conserve tokens
   const researchCache = new Map<
     string,
@@ -387,6 +426,7 @@ export function createApiApp(options: CreateApiAppOptions = {}): express.Express
       candidates: ArgumentCandidate[];
       usedGrounding: boolean;
       searchProvider: string;
+      aiCurated: boolean;
     }
   >();
 
@@ -1529,6 +1569,7 @@ SITE: <url ou vazio>`,
           cached: true,
           usedGrounding: cached.usedGrounding,
           searchProvider: cached.searchProvider,
+          aiCurated: cached.aiCurated,
         });
         return;
       }
@@ -1546,9 +1587,11 @@ SITE: <url ou vazio>`,
         let candidates: ArgumentCandidate[] = [];
         let searchProvider = 'gemini_grounding';
         let modelUsed = geminiModel;
+        let aiCurated = true;
 
-        try {
-          const groundedPrompt = `Pesquise matérias e estudos reais publicados no Brasil (ex: Sebrae, Think with Google, IBGE, portais jurídicos/de negócios) para embasar argumentos comerciais de vendas B2B.
+        if (Date.now() >= groundingBlockedUntil) {
+          try {
+            const groundedPrompt = `Pesquise matérias e estudos reais publicados no Brasil (ex: Sebrae, Think with Google, IBGE, portais jurídicos/de negócios) para embasar argumentos comerciais de vendas B2B.
 Nicho: ${cleanNiche}
 Assuntos / Objeções: ${cleanTopics}
 
@@ -1557,46 +1600,51 @@ Retorne exatamente 3 a 4 argumentos curtos baseados nas matérias encontradas (s
 HEAD: título curto e direto do argumento
 RESUMO: 2 a 3 frases objetivas com o dado/estudo real da matéria, pronto para usar em conversa comercial`;
 
-          const grounded = await generateWithFreeTierFallback(ai, {
-            primaryModel: geminiModel,
-            groundedPrompt,
-            tryGrounding: true,
-            allowUngroundedFallback: false,
-          });
-          modelUsed = grounded.modelUsed;
-
-          const groundingSources = collectGroundingUrls(grounded.response);
-          if (groundingSources.length > 0) {
-            const rawText = grounded.response.text || '';
-            const blocks = rawText
-              .split(/---ITEM---/i)
-              .map((b) => b.trim())
-              .filter((b) => b.length > 15);
-
-            blocks.forEach((block, idx) => {
-              const headMatch = block.match(/HEAD:\s*(.+)/i);
-              const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\nLINK:|$)/i);
-              const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
-              const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
-              const verifiedSource = groundingSources[idx]?.uri;
-
-              if (head && summary && verifiedSource) {
-                candidates.push({
-                  id: `cand-${Date.now()}-${idx}`,
-                  niche: cleanNiche,
-                  topic: cleanTopics,
-                  head,
-                  summary,
-                  sourceLink: verifiedSource,
-                });
-              }
+            const grounded = await generateWithFreeTierFallback(ai, {
+              primaryModel: geminiModel,
+              groundedPrompt,
+              tryGrounding: true,
+              allowUngroundedFallback: false,
+              timeoutMs: 10_000,
             });
+            modelUsed = grounded.modelUsed;
+
+            const groundingSources = collectGroundingUrls(grounded.response);
+            if (groundingSources.length > 0) {
+              const rawText = grounded.response.text || '';
+              const blocks = rawText
+                .split(/---ITEM---/i)
+                .map((b) => b.trim())
+                .filter((b) => b.length > 15);
+
+              blocks.forEach((block, idx) => {
+                const headMatch = block.match(/HEAD:\s*(.+)/i);
+                const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\nLINK:|$)/i);
+                const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
+                const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
+                const verifiedSource = groundingSources[idx]?.uri;
+
+                if (head && summary && verifiedSource) {
+                  candidates.push({
+                    id: `cand-${Date.now()}-${idx}`,
+                    niche: cleanNiche,
+                    topic: cleanTopics,
+                    head,
+                    summary,
+                    sourceLink: verifiedSource,
+                  });
+                }
+              });
+            }
+          } catch (groundingErr) {
+            if (isGeminiQuotaError(groundingErr)) {
+              groundingBlockedUntil = Date.now() + GROUNDING_COOLDOWN_MS;
+            }
+            if (!isGeminiRetryableError(groundingErr)) {
+              throw groundingErr;
+            }
+            // Grounding unavailable on Gemini Free Tier (429/timeout) -> proceed to real web article search
           }
-        } catch (groundingErr) {
-          if (!isGeminiRetryableError(groundingErr)) {
-            throw groundingErr;
-          }
-          // Grounding unavailable on Gemini Free Tier (429) -> proceed to real web article search
         }
 
         // 2. Real Web Article Search (Serper / Tavily / Free Google News RSS pt-BR) + Gemini Free-Tier curation
@@ -1642,50 +1690,79 @@ INDEX: número da matéria escolhida (apenas o dígito, ex: 1)
 HEAD: título curto e direto do argumento comercial baseado nessa matéria
 RESUMO: 2 a 3 frases objetivas conectando o tema real da matéria ao argumento de venda`;
 
-          const curated = await generateWithFreeTierFallback(ai, {
-            primaryModel: geminiModel,
-            groundedPrompt: curationPrompt,
-            tryGrounding: false,
-            allowUngroundedFallback: true,
-          });
-          modelUsed = curated.modelUsed;
+          try {
+            // Prefer fast Flash models first for curation so Vercel serverless responds in ~2-4s
+            const fastCurationModels = Array.from(
+              new Set([...GEMINI_FREE_FALLBACK_MODELS, geminiModel]),
+            );
+            const curated = await generateWithFreeTierFallback(ai, {
+              primaryModel: fastCurationModels[0],
+              candidateModels: fastCurationModels,
+              groundedPrompt: curationPrompt,
+              tryGrounding: false,
+              allowUngroundedFallback: true,
+              timeoutMs: 12_000,
+            });
+            modelUsed = curated.modelUsed;
 
-          const rawText = curated.response.text || '';
-          const blocks = rawText
-            .split(/---ITEM---/i)
-            .map((b) => b.trim())
-            .filter((b) => b.length > 15);
+            const rawText = curated.response.text || '';
+            const blocks = rawText
+              .split(/---ITEM---/i)
+              .map((b) => b.trim())
+              .filter((b) => b.length > 15);
 
-          const usedIndexes = new Set<number>();
-          blocks.forEach((block, idx) => {
-            const indexMatch = block.match(/INDEX:\s*\[?(\d+)\]?/i);
-            const headMatch = block.match(/HEAD:\s*(.+)/i);
-            const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\n(?:INDEX|HEAD|LINK):|$)/i);
+            const usedIndexes = new Set<number>();
+            blocks.forEach((block, idx) => {
+              const indexMatch = block.match(/INDEX:\s*\[?(\d+)\]?/i);
+              const headMatch = block.match(/HEAD:\s*(.+)/i);
+              const resumoMatch = block.match(/RESUMO:\s*([\s\S]*?)(?=\n(?:INDEX|HEAD|LINK):|$)/i);
 
-            const articleNum = indexMatch ? Number(indexMatch[1]) : NaN;
-            const article =
-              Number.isInteger(articleNum) &&
-              articleNum >= 1 &&
-              articleNum <= webResult.articles.length
-                ? webResult.articles[articleNum - 1]
-                : null;
+              const articleNum = indexMatch ? Number(indexMatch[1]) : NaN;
+              const article =
+                Number.isInteger(articleNum) &&
+                articleNum >= 1 &&
+                articleNum <= webResult.articles.length
+                  ? webResult.articles[articleNum - 1]
+                  : null;
 
-            const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
-            const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
+              const head = (headMatch?.[1] || '').trim().replace(/^["*]+|["*]+$/g, '');
+              const summary = (resumoMatch?.[1] || '').trim().replace(/\s+/g, ' ');
 
-            if (article && !usedIndexes.has(articleNum) && head && summary) {
-              usedIndexes.add(articleNum);
-              candidates.push({
-                id: `cand-${Date.now()}-${idx}`,
-                niche: cleanNiche,
-                topic: cleanTopics,
-                head,
-                summary,
-                // Always attach the REAL verified URL directly from the search result
-                sourceLink: article.url,
-              });
+              if (article && !usedIndexes.has(articleNum) && head && summary) {
+                usedIndexes.add(articleNum);
+                candidates.push({
+                  id: `cand-${Date.now()}-${idx}`,
+                  niche: cleanNiche,
+                  topic: cleanTopics,
+                  head,
+                  summary,
+                  // Always attach the REAL verified URL directly from the search result
+                  sourceLink: article.url,
+                });
+              }
+            });
+          } catch (curationErr) {
+            if (!isGeminiRetryableError(curationErr)) {
+              throw curationErr;
             }
-          });
+            // If Gemini is temporarily busy/429/timed out, fall through to direct real-article fallback below
+          }
+
+          // Ultimate resilience fallback: never discard real verified articles if Gemini curation failed
+          if (candidates.length === 0) {
+            aiCurated = false;
+            modelUsed = 'direct-web-fallback';
+            candidates = webResult.articles.slice(0, 3).map((article, idx) => ({
+              id: `cand-${Date.now()}-${idx}`,
+              niche: cleanNiche,
+              topic: cleanTopics,
+              head: article.title,
+              summary: article.snippet
+                ? `Conforme matéria publicada em ${article.source}: ${article.snippet}`
+                : `Matéria real publicada em ${article.source} sobre ${cleanNiche}. Abra a fonte original para conferir os dados completos e adaptar o resumo comercial antes de aprovar.`,
+              sourceLink: article.url,
+            }));
+          }
         }
 
         if (candidates.length === 0) {
@@ -1701,6 +1778,7 @@ RESUMO: 2 a 3 frases objetivas conectando o tema real da matéria ao argumento d
           candidates,
           usedGrounding: true,
           searchProvider,
+          aiCurated,
         });
 
         res.json({
@@ -1709,6 +1787,7 @@ RESUMO: 2 a 3 frases objetivas conectando o tema real da matéria ao argumento d
           usedGrounding: true,
           searchProvider,
           modelUsed,
+          aiCurated,
         });
       } catch (err) {
         if (isGeminiQuotaError(err)) {

@@ -175,6 +175,7 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
     try {
       const res = await fetch('/api/arguments/research', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
@@ -184,16 +185,28 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
           topics: researchTopics.trim(),
         }),
       });
-      const data = (await res.json()) as {
+      const rawBody = await res.text();
+      let data: {
         candidates?: ArgumentCandidate[];
         cached?: boolean;
         usedGrounding?: boolean;
         searchProvider?: string;
+        aiCurated?: boolean;
         error?: string;
-      };
+      } = {};
+      try {
+        data = rawBody ? (JSON.parse(rawBody) as typeof data) : {};
+      } catch {
+        data = {
+          error:
+            res.status === 504
+              ? 'A pesquisa demorou demais no servidor (timeout). Tente novamente com termos mais curtos.'
+              : `Resposta inesperada do servidor (HTTP ${res.status}). Tente novamente.`,
+        };
+      }
 
       if (!res.ok) {
-        setResearchError(data.error || 'Falha ao buscar referências para este nicho.');
+        setResearchError(data.error || `Falha ao buscar referências para este nicho (HTTP ${res.status}).`);
         return;
       }
 
@@ -214,12 +227,16 @@ export const ArgumentsBaseView: React.FC<ArgumentsBaseViewProps> = ({
           : providerTag
             ? ` (${providerTag})`
             : '';
+        const fallbackNote =
+          data.aiCurated === false
+            ? ' A IA estava temporariamente ocupada, então trouxemos as matérias reais direto para você conferir e editar o resumo.'
+            : '';
         setResearchNotice(
-          `${list.length} sugestão(ões) encontrada(s)${modeTag}. Clique em "Conferir fonte original" para abrir a matéria real antes de aprovar.`,
+          `${list.length} sugestão(ões) encontrada(s)${modeTag}.${fallbackNote} Clique em "Conferir fonte original" para abrir a matéria real antes de aprovar.`,
         );
       }
     } catch {
-      setResearchError('Erro de conexão ao pesquisar argumentos.');
+      setResearchError('Erro de conexão ao pesquisar argumentos. Verifique sua internet e tente novamente.');
     } finally {
       setIsResearching(false);
     }

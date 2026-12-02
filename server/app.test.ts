@@ -840,6 +840,113 @@ RESUMO: Segundo publicação do Portal Sorocaba.com, gerenciar e responder avali
   }
 });
 
+test('Arguments research caches grounding 429 cooldown and falls back to real articles when Gemini fails/times out', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'leadradar-gemini-fallback-'));
+  const calls: Array<{ model: string; hasTools: boolean }> = [];
+
+  const mockAi = {
+    models: {
+      async generateContent(params: {
+        model: string;
+        contents: string;
+        config?: Record<string, unknown>;
+      }) {
+        const hasTools = Boolean(params.config?.tools);
+        calls.push({ model: params.model, hasTools });
+        if (hasTools) {
+          throw new Error(
+            '{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}',
+          );
+        }
+        throw new Error('Timeout após 12s em Gemini');
+      },
+    },
+  };
+
+  const mockSearchArticles = async () => ({
+    provider: 'google_news_rss' as const,
+    articles: [
+      {
+        title: 'Por que clínicas de estética perdem clientes sem site próprio',
+        source: 'Sebrae Nacional',
+        url: 'https://sebrae.com.br/materia-real-estetica-site-2026',
+        snippet: 'Estudo mostra que clientes pesquisam no Google antes de agendar procedimentos.',
+      },
+      {
+        title: 'Avaliações no Google Meu Negócio aumentam agendamentos locais',
+        source: 'Portal Negócios',
+        url: 'https://portalnegocios.com.br/materia-real-gmn-2026',
+      },
+    ],
+  });
+
+  try {
+    const storage = createStorage({
+      dataDir: tmpDir,
+      isVercel: false,
+      databaseUrl: '',
+      kvUrl: '',
+      kvToken: '',
+    });
+    const app = createApiApp({
+      storage,
+      sessionSecret: 'fallback-resilience-secret-123',
+      genAiClient: mockAi,
+      searchArticles: mockSearchArticles,
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Admin Fallback',
+          username: 'admin.fallback',
+          password: 'Password@123',
+        }),
+      });
+      const { token } = (await regRes.json()) as { token: string };
+      const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
+
+      // 1. First request hits grounding 429, then curation timeout -> falls back to direct real articles
+      const res1 = await fetch(`${baseUrl}/api/arguments/research`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ niche: 'Estética', topics: 'site próprio' }),
+      });
+      assert.equal(res1.status, 200);
+      const data1 = (await res1.json()) as {
+        candidates: Array<{ head: string; summary: string; sourceLink: string }>;
+        aiCurated: boolean;
+        searchProvider: string;
+      };
+      assert.equal(data1.aiCurated, false);
+      assert.equal(data1.searchProvider, 'google_news_rss');
+      assert.equal(data1.candidates.length, 2);
+      assert.equal(
+        data1.candidates[0].sourceLink,
+        'https://sebrae.com.br/materia-real-estetica-site-2026',
+      );
+      assert.ok(data1.candidates[0].summary.includes('Sebrae Nacional'));
+      assert.equal(calls.filter((c) => c.hasTools).length, 1);
+
+      // 2. Second request with new topic skips grounding completely thanks to 6h cooldown
+      const res2 = await fetch(`${baseUrl}/api/arguments/research`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ niche: 'Odontologia', topics: 'avaliações Google' }),
+      });
+      assert.equal(res2.status, 200);
+      assert.equal(calls.filter((c) => c.hasTools).length, 1);
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('Vercel serverless entry point (api/index.ts) exports a valid Express request handler', async () => {
   const mod = await import('../api/index.js');
   assert.equal(typeof mod.default, 'function');

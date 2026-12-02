@@ -149,38 +149,43 @@ async function searchViaSerper(
 ): Promise<RealWebArticle[]> {
   const results = await Promise.all(
     queries.slice(0, 3).map(async (q) => {
-      const res = await fetchImpl('https://google.serper.dev/search', {
-        method: 'POST',
-        headers: {
-          'X-API-KEY': apiKey,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ q, gl: 'br', hl: 'pt-br', num: 6 }),
-      });
-      if (!res.ok) return [];
-      const data = (await res.json()) as {
-        organic?: Array<{ title?: string; link?: string; snippet?: string; date?: string }>;
-      };
-      return (data.organic || [])
-        .map((item): RealWebArticle | null => {
-          const safeUrl = sanitizeHttpUrl(item.link);
-          if (!safeUrl || !item.title) return null;
-          let host = '';
-          try {
-            host = new URL(safeUrl).hostname.replace(/^www\./, '');
-          } catch {
-            host = '';
-          }
-          if (BLOCKED_NEWS_SOURCES.has(host.split('.')[0])) return null;
-          return {
-            title: item.title.trim(),
-            source: host || 'Web',
-            url: safeUrl,
-            snippet: item.snippet?.trim(),
-            publishedAt: item.date?.trim(),
-          };
-        })
-        .filter((x): x is RealWebArticle => x !== null);
+      try {
+        const res = await fetchImpl('https://google.serper.dev/search', {
+          method: 'POST',
+          headers: {
+            'X-API-KEY': apiKey,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ q, gl: 'br', hl: 'pt-br', num: 6 }),
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) return [];
+        const data = (await res.json()) as {
+          organic?: Array<{ title?: string; link?: string; snippet?: string; date?: string }>;
+        };
+        return (data.organic || [])
+          .map((item): RealWebArticle | null => {
+            const safeUrl = sanitizeHttpUrl(item.link);
+            if (!safeUrl || !item.title) return null;
+            let host = '';
+            try {
+              host = new URL(safeUrl).hostname.replace(/^www\./, '');
+            } catch {
+              host = '';
+            }
+            if (BLOCKED_NEWS_SOURCES.has(host.split('.')[0])) return null;
+            return {
+              title: item.title.trim(),
+              source: host || 'Web',
+              url: safeUrl,
+              snippet: item.snippet?.trim(),
+              publishedAt: item.date?.trim(),
+            };
+          })
+          .filter((x): x is RealWebArticle => x !== null);
+      } catch {
+        return [];
+      }
     }),
   );
 
@@ -194,39 +199,44 @@ async function searchViaTavily(
 ): Promise<RealWebArticle[]> {
   const results = await Promise.all(
     queries.slice(0, 2).map(async (q) => {
-      const res = await fetchImpl('https://api.tavily.com/search', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          api_key: apiKey,
-          query: `${q} Brasil`,
-          max_results: 8,
-          search_depth: 'basic',
-        }),
-      });
-      if (!res.ok) return [];
-      const data = (await res.json()) as {
-        results?: Array<{ title?: string; url?: string; content?: string }>;
-      };
-      return (data.results || [])
-        .map((item): RealWebArticle | null => {
-          const safeUrl = sanitizeHttpUrl(item.url);
-          if (!safeUrl || !item.title) return null;
-          let host = '';
-          try {
-            host = new URL(safeUrl).hostname.replace(/^www\./, '');
-          } catch {
-            host = '';
-          }
-          if (BLOCKED_NEWS_SOURCES.has(host.split('.')[0])) return null;
-          return {
-            title: item.title.trim(),
-            source: host || 'Web',
-            url: safeUrl,
-            snippet: item.content?.slice(0, 280).trim(),
-          };
-        })
-        .filter((x): x is RealWebArticle => x !== null);
+      try {
+        const res = await fetchImpl('https://api.tavily.com/search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_key: apiKey,
+            query: `${q} Brasil`,
+            max_results: 8,
+            search_depth: 'basic',
+          }),
+          signal: AbortSignal.timeout(7000),
+        });
+        if (!res.ok) return [];
+        const data = (await res.json()) as {
+          results?: Array<{ title?: string; url?: string; content?: string }>;
+        };
+        return (data.results || [])
+          .map((item): RealWebArticle | null => {
+            const safeUrl = sanitizeHttpUrl(item.url);
+            if (!safeUrl || !item.title) return null;
+            let host = '';
+            try {
+              host = new URL(safeUrl).hostname.replace(/^www\./, '');
+            } catch {
+              host = '';
+            }
+            if (BLOCKED_NEWS_SOURCES.has(host.split('.')[0])) return null;
+            return {
+              title: item.title.trim(),
+              source: host || 'Web',
+              url: safeUrl,
+              snippet: item.content?.slice(0, 280).trim(),
+            };
+          })
+          .filter((x): x is RealWebArticle => x !== null);
+      } catch {
+        return [];
+      }
     }),
   );
 
@@ -246,6 +256,7 @@ async function searchViaGoogleNewsRss(
             'User-Agent': 'Mozilla/5.0 (compatible; LeadRadar/1.0)',
             Accept: 'application/rss+xml, application/xml, text/xml',
           },
+          signal: AbortSignal.timeout(7000),
         });
         if (!res.ok) return [];
         const xml = await res.text();

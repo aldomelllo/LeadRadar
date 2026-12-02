@@ -228,16 +228,28 @@ export default function App() {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
       },
-      keepalive: true,
+      // Do NOT use keepalive: true here — browsers hard-cap keepalive payloads at 64 KB,
+      // which rejects CRM states as soon as ~25+ leads are collected.
       body: JSON.stringify(nextState),
     })
-      .then((res) => {
+      .then(async (res) => {
         if (res.ok) {
           setSyncWarning(null);
         } else if (res.status === 401) {
           setSyncWarning('Sessão expirada ao sincronizar. Faça login novamente.');
+        } else if (res.status === 413) {
+          setSyncWarning('Base excedeu o limite de envio (4 MB). Exporte um backup JSON.');
         } else {
-          setSyncWarning('Alterações salvas localmente, mas falhou a sincronização com o servidor.');
+          let detail = '';
+          try {
+            const payload = (await res.json()) as { error?: string };
+            if (payload?.error) detail = ` (${payload.error})`;
+          } catch {
+            // ignore non-JSON body
+          }
+          setSyncWarning(
+            `Alterações salvas localmente, mas falhou a sincronização com o servidor (HTTP ${res.status})${detail}.`,
+          );
         }
       })
       .catch(() => {
@@ -891,8 +903,17 @@ export default function App() {
       )}
 
       {syncWarning && (
-        <div className="border-b border-red-200 bg-red-50 px-4 py-2 text-center text-xs font-medium text-red-900">
-          {syncWarning}
+        <div className="border-b border-red-200 bg-red-50 px-4 py-2 text-xs font-medium text-red-900">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-3">
+            <span>{syncWarning}</span>
+            <button
+              type="button"
+              onClick={() => pushStateToServer(stateRef.current)}
+              className="rounded-md border border-red-300 bg-white px-2.5 py-0.5 text-[11px] font-semibold text-red-800 hover:bg-red-100"
+            >
+              Sincronizar agora
+            </button>
+          </div>
         </div>
       )}
 
